@@ -122,6 +122,25 @@ gated to CPU:        778  (permuted/non-contiguous, some k_v variants)
 ```
 So real LLM weights (4-bit/8-bit) now execute on the NPU and match the CPU reference. Caveat: this is **dequant→fp16** — correct and broad coverage, but it throws away the INT throughput and the memory-bandwidth win (weights still read as 4-bit but expand to fp16 on the host before the NPU). Native INT4/INT8 (`RKNN_*_INT4/INT8`) is the throughput follow-on.
 
+## Milestone 7 (2026-06-12): benchmark — the GEMV-vs-GEMM verdict ✅
+
+Steady-state NPU matmul, FP16, weight pre-loaded (`experimental/ggml-rknpu/rknpu_bench.c`):
+
+| Workload | shape | NPU throughput |
+|---|---|---|
+| **decode** GEMV (proj) | M=1, K=2048, N=2048 | **8.1 GFLOP/s** (1.04 ms/call) |
+| decode GEMV (ffn up) | M=1, N=5504 | 9.0 GFLOP/s |
+| decode GEMV (lm_head) | M=1, N=32000 | 10.9 GFLOP/s |
+| **prefill** GEMM | M=256, K=2048, N=2048 | **442 GFLOP/s** |
+| prefill GEMM | M=512 | **548 GFLOP/s** |
+
+**~60× gap between prefill (GEMM) and decode (GEMV).** The conv/MAC array is starved at batch-1 (decode is a memory-bound matrix-vector product), but near-peak for large-M GEMM (prefill processes the whole prompt at once). This empirically reproduces the wall that [marty1885](https://clehaxze.tw) and Tomeu Vizoso describe.
+
+**Verdict:** an RKNPU ggml backend is **worthwhile for prefill** (offload prompt processing → faster time-to-first-token) and **not for decode** (~8 GFLOP/s loses to a multi-core A76 CPU; keep decode on CPU). The natural design is a **hybrid `offload_op` policy**: route large-M MUL_MAT (prefill) to the NPU, leave M≈1 GEMV (decode) on the CPU.
+
+### Perf note (Step 3, weight cache)
+A cross-call weight cache keyed by `src0->data` was tried and reverted — it caused 316 `test-backend-ops` failures because ggml reuses leaf/compute buffers across tensors (stale `B` returned for a different weight at the same address). The dequant+transpose of `B` is the per-call integration overhead; a *safe* per-weight cache must hang off the tensor/buffer (an `extra`/buffer hook with a free path), not a raw pointer map. The benchmark above sidesteps this by pre-loading the weight, so it measures the true steady-state matmul cost.
+
 ## Next steps (worklist)
 
 - [x] **Memory layer** validated on hardware (Milestone 1, raw DRM `MEM_*`).
