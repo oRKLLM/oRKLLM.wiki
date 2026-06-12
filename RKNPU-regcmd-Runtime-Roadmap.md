@@ -87,9 +87,9 @@ From-scratch int8 (`RKNN_INT8_MM_INT8_TO_INT32`) matmul synthesis validated vs C
 - **M3.1 — single resident arena.** ✅ Upload all weights once into one `MEM_CREATE`
   region; matmuls reference by offset. *Verify:* hundreds of matmuls, zero re-upload,
   **no 150-context wall.**
-- **M3.2 — prefill GEMM.** NPU-expected weight tiling + batched M. *Verify:* a single
+- **M3.2 — prefill GEMM.** 🔬 (large-M needs M-tiling) NPU-expected weight tiling + batched M. *Verify:* a single
   layer's matmul hits librkllmrt-class throughput.
-- **M3.3 — decode GEMV (M=1).** *Verify:* confirm bandwidth-bound (≈ CPU); decide
+- **M3.3 — decode GEMV (M=1).** ✅ *Verify:* confirm bandwidth-bound (≈ CPU); decide
   NPU-vs-CPU routing for decode (likely keep decode on CPU).
 
 
