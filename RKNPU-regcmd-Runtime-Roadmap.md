@@ -175,7 +175,13 @@ The open NPU matmul **primitive set is complete and production-shaped** — both
 - **M4.2 — non-matmul CPU ops** ✅ — RMSNorm, RoPE, attention/softmax, SiLU/SwiGLU.
 - **M4.3 — full decoder-layer hybrid forward** ✅ — matmul on NPU, ops on CPU; validated
   vs a pure-CPU reference.
-- **M4.4 — KV cache + multi-layer / real-model wiring** ⏳ → folds into Phase 5 (M5).
+- **M4.4 — KV-cache incremental decode** ✅ — token-by-token, M=1 projections, RoPE at the
+  running position, attention over cached K/V; validated vs CPU and consistent with prefill.
+- **Multi-layer / real-model wiring** ⏳ → Phase 5 (M5).
+
+**Phase 4 is complete.** The open NPU stack now runs a full transformer decoder layer end
+to end — prefill and KV-cache decode — with matmul on the NPU and the non-matmul ops on the
+CPU, all validated to fp16 precision and in the regression suite (43 cases).
 
 ### M4.1–M4.3 — first full transformer layer on the open NPU stack ✅ (2026-06-12)
 The matmul kernels are now a **library** (`rknpu_mm.{h,c}`): `rknpu_mm_init` → `rknpu_mm_pack(K,N,B)` (pack + upload weights once, resident) → `rknpu_mm_run(w,M,A,C)` (stream activations; K-split hybrid internally, arbitrary M/K/N). On top of it, `rknpu_layer.c` runs a complete **Llama/Qwen-style decoder layer** — `h = x + Wo·Attn(RoPE(Q,K),V)`, `y = h + Wdown·(SiLU(Wgate·hn) ⊙ Wup·hn)` — with the seven big projections on the NPU and the non-matmul ops (RMSNorm / RoPE-NeoX / causal softmax / SwiGLU) on the CPU (the pragmatic hybrid graph).
@@ -186,7 +192,10 @@ Two bugs found while turning the standalone kernels into a reusable library:
 1. **`setr` must patch ALL matching regcmd entries, not the first.** The template carries some regs (`0x1040`) more than once and the NPU uses a *later* copy; first-match-only left a stale schedule value — wrong for multi-M-tile shapes only (single-tile masked it).
 2. **A freshly (re)allocated output buffer is cold** — its first submit returns stale data. The one-time warmup must re-fire whenever the output buffer is resized (here when N grows 512→2048 between projections), not just once per context.
 
-Both are NPU-state subtleties (not algorithm errors) — the kind of thing the standalone one-shot kernels never exercised. Next: stack layers + load a real model's weights (M5).
+Both are NPU-state subtleties (not algorithm errors) — the kind of thing the standalone one-shot kernels never exercised.
+
+### M4.4 — KV-cache incremental decode ✅ (2026-06-12)
+`rknpu_decode.c` runs the same layer one token at a time: per step, M=1 NPU projections, RoPE at the running position, append K/V to a per-layer cache, attend over the cached keys/values. Validated vs a pure-CPU reference over a 16-token sequence — **maxabs 0.044 vs |ref|max 276**, *identical* to the prefill layer's error, confirming prefill ↔ incremental-decode causal consistency. This is the token-generation path (M=1 matmuls, the decode regime). **Phase 4 done.** Next: stack N layers + load a real model's weights / tokenizer / embeddings / LM-head (M5).
 
 
 ### M3.2 — prefill GEMM (large M) 🔬 (2026-06-12, refined)
