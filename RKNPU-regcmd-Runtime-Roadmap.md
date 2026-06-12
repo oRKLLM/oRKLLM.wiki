@@ -129,6 +129,14 @@ The remaining GEMM edge is the NPU's **internal M-tiling scheduler** (`0x1010`, 
 
 `0x1010` = 16·(rows-per-M-tile): K=256→128, K=512→64, K=1024→**48** rows (not a clean 1/K — there's a floor/rounding in the SRAM heuristic). `0x1040` is a packed bitfield encoding the M-tile schedule. Modeling this scheduler is the last GEMM piece — bounded RE, but genuinely the NPU's tiling logic (what `rknn_matmul` computes internally), not a single formula. **The GEMM is correct without it for the common range: any M at K≤256, large-N at small K, GEMV, and all int8/fp16 K%32/N%(16|32) shapes that fit one M-tile.**
 
+
+### M3.2 — multi-M-tile attempt (the honest wall)
+Tried to finish the large-M+large-K edge two ways; both hit a genuine NPU multi-M-tile **state** behavior I could not crack this session:
+- **NPU internal M-scheduler** — `0x1010`/`0x1040` are K-dependent (data table above); even with the right values for moderate cases, the **2nd M-tile's output lands wrong** for large-M+large-K.
+- **Software M-tiling** (split M into ≤cap row-chunks, loop submits over resident weights) — fails on the 2nd chunk in *both* sub-variants: **offset feature addressing corrupts** the result, and **same-address re-upload reads a stale NPU feature cache** (M3.1's loop worked only because its feature was static and only the *weight* address changed). Non-cacheable buffers + warm-up submit didn't resolve it.
+
+So consecutive submits with **changing feature data** is the unsolved bit — the NPU appears to reuse feature state across jobs in a way that needs an invalidation/handshake I haven't found, or a fresh feature buffer per chunk. **The single-M-tile GEMM is solid** (any M at K≤256, large-N at small K, GEMV, all int8/fp16); large-M+large-K prefill batching is the remaining edge and is genuinely harder than a register formula.
+
 ## Phase 6 — Payoff
 - **M6.1 — multi-layer hidden states** → resolves [#462], enables **open EAGLE-3**.
 - **M6.2 — open NPU prefill engine** selectable in oRKLLM (the two-engine model:
