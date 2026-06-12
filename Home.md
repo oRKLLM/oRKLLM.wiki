@@ -8,7 +8,8 @@ Engineering investigations, hardware research, and findings for **oRKLLM** — t
 
 - **[NPU Inference Optimization](NPU-Inference-Optimization)** — speculative decoding, `prefillAndCache`, FP8 KV cache verdict, the reverse-engineered `.rkllmcache` format.
 - **[NPU Parallelism and Eagle-3 Feasibility](NPU-Parallelism-and-Eagle3-Feasibility)** — NPU core count, parallel inference, `GET_LOGITS` constant-time scaling, Eagle-3 feasibility verdict and implementation.
-- **[Eagle-3 Debugging Session — 2026-06-11](Eagle3-Debugging-Session-2026-06-11)** — why Eagle-3 hung forever on the NPU and never used the GPU; four root-cause bugs (safetensors parser, FINISH-state hang, IPC serialization, embd mismatch).
+- **[Eagle-3 Debugging Session — 2026-06-11](Eagle3-Debugging-Session-2026-06-11)** — why Eagle-3 hung forever on the NPU and never used the GPU; four root-cause bugs (safetensors parser, FINISH-state hang, IPC serialization, embd mismatch), plus the 1.7B run (v1 draft ≈ 0%, verify segfault) and worker-crash hardening.
+- **[RKLLM Runtime Internals](RKLLM-Runtime-Internals)** — recon of `librkllmrt.so`: it's a stripped llama.cpp + ggml with a proprietary NPU backend; exported API, how `GET_LAST_HIDDEN_LAYER` works, and the feasibility verdict for patching in multi-layer hidden states.
 
 ## Contributing
 

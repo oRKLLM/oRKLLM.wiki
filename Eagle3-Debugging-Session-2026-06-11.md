@@ -150,7 +150,16 @@ Drove the full pipeline on `Qwen3-1.7B-Base` (target) + `AngelSlim/Qwen3-1.7B_ea
 
 **Robustness fix shipped (alpha):** a dead worker no longer crashes the server. Previously the worker's IPC `'error'` (`ERR_IPC_CHANNEL_CLOSED` on send to a dead channel) was unhandled and took the whole process down. Now the pool attaches persistent `'error'`/`'exit'` guards at the fork sites (marks the slot unloaded on unexpected exit) and `eagle.js` rejects cleanly on worker death / send failure and ends generation gracefully on a rollback failure.
 
-**Net:** Eagle-3 on RKLLM faces three stacked blockers — degenerate v1 draft (needs real multi-layer features), the `GET_LOGITS` keep_history verify crash, and (for VL) the #462 zero-hidden bug. The realistic unlock is an **rkllm-toolkit EAGLE export** of a non-VL target that natively returns the 3 aux layers (the VL model already proved the runtime *can* return 4 blocks), which would address the draft quality; the verify crash still needs a keep_history-free path.
+**Net:** Eagle-3 on RKLLM faces three stacked blockers — degenerate v1 draft (needs real multi-layer features), the `GET_LOGITS` keep_history verify crash, and (for VL) the #462 zero-hidden bug.
+
+### Multi-layer hidden states: rkllm-toolkit ruled out; runtime is llama.cpp (2026-06-12)
+
+Investigated whether the 3 aux layers can be obtained:
+
+- **rkllm-toolkit EAGLE export — confirmed NOT supported.** Read the actual `rkllm/api/rkllm.py` source (extracted from the 1.2.3 wheel) and string-scanned all compiled `.so` modules: zero hits for `eagle|speculat|draft|aux_hidden|num_hidden_layers_to_export`. `build()`/`load_huggingface()` have no such parameter; no EAGLE workflow exists toolkit- or runtime-side (`RKLLMInferMode` has exactly GENERATE/GET_LAST_HIDDEN_LAYER/GET_LOGITS). The Qwen3-VL `10240 = 4×2560` return is a **VL quirk/bug**, not a deliberate multi-aux-layer feature. So there is no supported route to remove the v1 approximation.
+- **Binary patching — feasibility recon done.** `librkllmrt.so` turns out to be a **stripped llama.cpp + ggml** with a proprietary NPU backend (build `77daf2e2`, 1.2.3). Per-layer residuals are ggml tensors (capturable, not NPU-opaque), so exposing 3 layers is feasible-but-hard (hook the ggml NPU-backend compute, or match the stripped graph-build against the llama.cpp base revision). Full recon + verdict: **[RKLLM Runtime Internals](RKLLM-Runtime-Internals)**.
+
+Given both: the lowest-risk route to a usable draft is **training a single-last-layer draft head** (EAGLE retrained on last-layer features, or Medusa) that fits RKLLM's native 1-layer output — no runtime changes. The `GET_LOGITS` keep_history verify crash still needs a keep_history-free path regardless.
 
 ## Outcome
 
