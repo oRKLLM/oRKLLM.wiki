@@ -227,4 +227,7 @@ Two register/template corrections (all-ones had masked them):
 
 **Remaining edge:** when **K>32 AND N>16 simultaneously**, results diverge (C[0] is right, the rest mis-placed) → the weights need *nested* K×N tiling (N also tiles by 16) and the output needs de-tiling. Single-tile-in-either-dimension is solved; the nested case is the next step. Then M2.3 (int8/w8a8) and Phase 3 (resident weights).
 
+
+**Nested-tiling frontier (K>32 AND N>16):** results are correct-magnitude but position-scrambled. Verified individually correct: weights `[Ktile][N][32]` (dump-confirmed for K=64/N=32), feature flat `[M][K]`, and the regcmd (byte-identical to librknnrt's for the 112 shared entries; its extra entries are just trailing zero padding). The remaining cause is **per-tile reconfiguration**: librknnrt's regcmd is a *sequential program* that rewrites address/offset registers between tile passes — a single-pass template can't express it. Closing this needs descriptor-driven codegen that emits the multi-pass regcmd (compute per-tile strides/addresses and replicate the run block per tile), i.e. the approach mtx512 uses. This is the boundary between "parameterize one captured pass" and "generate the program" — a multi-week step, not a value tweak.
+
 **Tooling:** `rknpu_synth.c` (synth+validate), `layout_probe*.c` (operand-layout derivation via librknnrt + dump shim).
