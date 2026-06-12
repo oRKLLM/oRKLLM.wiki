@@ -1,5 +1,8 @@
 # ggml-backend-rknpu — a from-scratch ggml backend for the RK3588 NPU
 
+> ⚠️ **CORRECTION (Milestone 15, 2026-06-12):** the decode numbers in Milestones 7, 10, 13 and 14 were taken with the board's **DRAM throttled to 528 MHz** (¼ of the RK3588's 2112 MHz max) — its DMC DVFS governor was parked at the lowest step. Decode is bandwidth-bound, so this crushed the NPU's numbers specifically. **At full DDR the NPU is competitive on decode and clearly wins prefill** — the "CPU wins, replace the runtime" verdict in M13/M14 is RETRACTED. See **Milestone 15** below.
+
+
 Goal: write a fresh `ggml_backend_rknpu` that drives the Rockchip NPU directly through its DRM kernel driver (`/dev/dri/renderD*`), so a current llama.cpp/ggml (with native EAGLE-3, multi-layer hidden states, speculative decoding) can run on the NPU — instead of being stuck on Rockchip's frozen, closed `librkllmrt.so` fork. This is the "sustainable architecture" identified in [RKLLM Runtime Internals](RKLLM-Runtime-Internals).
 
 Code lives in the oRKLLM repo under `experimental/ggml-rknpu/`. This page is the running engineering log.
@@ -287,6 +290,30 @@ Building oRKLLM's serving on **open llama.cpp (CPU, optionally +Vulkan for some 
 Caveats to confirm before committing: (a) test more sizes (a 4B `w4a16` rkllm would narrow the quant gap — match quant for a fair fight); (b) librkllmrt's NPU prefill may pull ahead on long prompts (compute-bound) — measure TTFT on real prompts; (c) the Mali GPU path stays unused (slowest, per Milestones 11–13).
 
 **Bottom line:** the entire NPU thread converges here — for LLM *serving* on RK3588, the NPU (closed runtime or a custom backend) is not the win it appears; **open llama.cpp on the CPU is the stronger, more flexible, fully-open path**, and on this evidence it's faster too. The NPU's niche is narrow (prefill of long prompts), and even there it's contestable.
+
+## Milestone 15 (2026-06-12): the DRAM-throttle confound — fair NPU-vs-CPU at full clocks ✅
+
+Two reviewer challenges (thank you) overturned Milestones 13–14: (1) I had compared `librkllmrt` **w8a8 (8-bit)** to llama.cpp **q4 (4-bit)** — a 2× bytes/token handicap; (2) maybe the NPU wasn't running optimally. A web-search **control metric** settled it: published rkllm on Qwen3-1.7B/RK3588 is **~13.6 tok/s** decode, but oRKLLM measured **5.5** — a 2.5× shortfall. Root cause: not oRKLLM (its `generate_time_ms` is librkllmrt's own perf struct), not NPU cores/clock (3 cores, 1.0 GHz), but the **DMC governor parked DDR at 528 MHz** vs the 2112 MHz max — a 4× bandwidth deficit, which a bandwidth-bound decode feels directly.
+
+Fixed (`dmc` + cpufreq governors → `performance`) and re-measured, **Qwen3-1.7B, same board:**
+
+| | NPU `librkllmrt` w8a8 | CPU llama.cpp Q8_0 | CPU llama.cpp Q4_0 |
+|---|---|---|---|
+| **decode (tok/s)** | **11.2** | 11.4 | 16.6 |
+| **prefill (tok/s)** | **134.7** | 73.0 | 91.0 |
+
+- **NPU decode 5.5 → 11.2** (~2×) purely from unthrottling DDR → bandwidth-bound confirmed, and now in line with the published ~13.6.
+- **CPU barely moved** (Q8 11.8→11.4) → the A76 cores are **compute-bound**, not bandwidth-bound, at this size. That asymmetry is why DDR freq helps the NPU but not the CPU.
+- **Matched 8-bit: decode is a tie (11.2 ≈ 11.4); NPU wins prefill 1.85× (135 vs 73).**
+- CPU's only decode edge is via lower-bit quant (q4 16.6) — a quant lever, not a hardware win; a `w4a16` rkllm would likely retake it.
+
+### Retraction
+**M13/M14's "CPU wins decisively, replace the closed runtime" is withdrawn.** At matched quant and full clocks the closed NPU runtime is *competitive on decode and clearly better on prefill* — it is doing its job. The honest verdict on replacing `librkllmrt`:
+- **For speed alone: no.** The NPU ties/wins at matched precision and the per-op ggml backend (M1–12) still can't compete (per-op upload). Replacing with CPU llama.cpp would trade away prefill (1.85×) for nothing on decode.
+- **The remaining case for an open path is *features/flexibility*, not speed**: quant choice (q2–q8), EAGLE-3, every architecture, grammars, active upstream. Worth it only if those outweigh losing NPU prefill.
+
+### Methodology lesson (the big one)
+**Always verify the board isn't power-throttled before benchmarking, and always match quant.** Every decode number across this entire log before M15 was taken at ¼ DRAM clock; the qualitative "decode is bandwidth-bound" held, but the CPU-vs-NPU *ranking* inverted once the confound was removed. A web-search control metric is what exposed it — when your number is 2.5× off the community's for the same model, the bench rig is suspect, not the conclusion.
 
 ## Next steps (worklist)
 
