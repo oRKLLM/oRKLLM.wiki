@@ -49,7 +49,14 @@ Anchor strings: `0x5c76a8` `GGML_ASSERT(%s) failed`; `0x5db218` the embd_size as
 - **Multi-layer hidden export — NOT a constant flip.** The 3 aux layers are never written to the output buffer, so there's nothing in `llama_output_reserve`/the copy to redirect. They'd have to be **added as graph outputs in `llama_build_graph`** (code insertion → detour/code-cave) + the buffer resized + copied. Deep surgery into stripped optimized ARM64; multi-week, version-fragile, and high-risk for the shared runtime. Not done.
 - **Verify-crash assert — the only single-site lever is global and unsafe.** All asserts funnel through `ggml_abort` @ `0x2937d4`; NOP-ing it to `ret` (`0xd65f03c0`) would bypass *every* `GGML_ASSERT` during normal inference too (clean aborts → silent corruption), and wouldn't fix the underlying `mask->ne[0]==a->ne[0]` dimension mismatch. Bypassing a single specific site needs locating that assert's conditional branch (one of 738) and is still risky. Not applied to the live runtime.
 
-**Conclusion:** binary-patching `librkllmrt.so` to make Eagle-3 accelerate is a genuine multi-week RE project (interactive Ghidra + hardware debugger + matched llama.cpp base revision), not an in-session task. The lower-risk route to a *working* Eagle-3 remains **training a single-last-layer draft head** that fits RKLLM's native 1-layer `GET_LAST_HIDDEN_LAYER` output — no runtime modification.
+**Verify crash is a real dimension bug, not just an assert (located 2026-06-12).** The `mask->ne[0]==a->ne[0]` assert string is at `0x5e8508`; its abort tail is at `0x2b56c8` (sibling `mask->ne[1]>=a->ne[1]` at `0x2b56b8`), inside `ggml_soft_max_ext`'s shape validation. The assert fires during the EAGLE verify (`GET_LOGITS`, token-input, `keep_history=true`) because RKLLM builds that graph with a KQ-mask whose `ne[0]` (n_kv) genuinely mismatches the scores tensor. So NOP-ing the guard would let `soft_max` run against a wrong-sized mask → OOB/garbage logits, **not** a correct verify. The fix would have to correct how the verify graph sizes the mask under `keep_history` — inside the graph build, not at the assert.
+
+**Conclusion:** binary-patching `librkllmrt.so` to make Eagle-3 accelerate is a genuine multi-week RE project (interactive Ghidra + hardware debugger + matched llama.cpp base revision), not an in-session task. Every tractable single-site patch was found to be either insufficient or unsafe:
+- Multi-layer hidden export → needs code insertion in `llama_build_graph` (no constant to flip); and truncating the layer loop yields `output_norm(h_L)`, not the *raw* residual the EAGLE head's `fc` was trained on.
+- Verify `keep_history` crash → a real mask-dimension bug in the graph build; bypassing the assert gives garbage, not correct logits.
+- Global `ggml_abort` NOP (`0x2937d4`) → unsafe for the shared runtime.
+
+The lower-risk route to a *working* Eagle-3 remains **training a single-last-layer draft head** that fits RKLLM's native 1-layer `GET_LAST_HIDDEN_LAYER` output — no runtime modification.
 
 ## Practical recommendation
 
