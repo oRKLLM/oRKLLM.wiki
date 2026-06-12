@@ -140,6 +140,17 @@ K is split into ≤1024 **clean** slices (where `R=65536/K` is exact); each slic
 
 **Validated vs CPU, arbitrary M/K/N, 0 mismatches**, incl. LLM-scale: 512×8192×128, 512×4096×512, **256×11008, 256×14336**, 128×1280×64. **Both precisions (fp16 + int8/w8a8) now have a fast, correct, arbitrary-shape GEMM.** Phase 2–3 — the complete open NPU matmul engine — is done.
 
+### Buffer pool ✅ + the "PC_DATA single-pass", investigated (2026-06-12)
+
+**Buffer pool — done.** The hybrid now allocates ONE feature+output buffer pair and reuses it (no per-tile `MEM_CREATE`/`mmap`/`DESTROY`). Counterintuitive finding: a single STABLE reused buffer is correct AND fastest; rotating through >1 pooled buffer **corrupts** results (corruption grows with depth) — the NPU caches feature state by address across sequential submits, so a changing feature IOVA desyncs it (opposite of the multi-task-in-one-submit case). Surfaced a latent bug while testing: **non-power-of-2 K** (11008, 5120, 768, 1536) hit the scheduler anomaly and were silently wrong in the old hybrid (only power-of-2 K was ever tested); both fp16 and int8 now gate the fast scheduler on clean Kp and fall back to the proven per-M-tile path for odd remainder slices, so "arbitrary K" is genuinely true.
+
+**"PC_DATA single-pass" — there is NO PC_DATA accumulation buffer.** The original note assumed K≥4096 single-pass needed a PC_DATA partial-sum buffer (`0x101:0x10`/`0x14`). A complete regcmd diff of librknnrt's two chained ops at K=4096 disproves it: the ops differ only in `0x1070` (feature slice) and `0x4020` (output slice) with **identical weights** — they are **M-tiles each doing the FULL K in one op**, not K-slices that accumulate. The `0x2000` bit in `0x1040` is a "subsequent M-tile" scheduler flag, not a DRAM accumulate (verified: separate-submit accumulate gives last-slice-only; chained op1 *overwrites*).
+
+What is actually true:
+- **PC-chaining works.** One submit runs S chained regcmd blocks via the word-216 trailer: `(reg 0x10, blk 0x0101)`=next regcmd addr, `(reg 0x14)`=`0x37`/`0`. This is exactly what the old `rknpu_mt.c` was missing (it listed tasks but never set the chain pointer → sequencer never advanced → timeout). Pointing `0x101:0x10` anywhere else → timeout (confirms it's the chain pointer).
+- **Single-op full-K for M≤R.** The NPU iterates K internally in one op. **Decode (M=1) does ANY K in ONE submit** (`0x1010=0x20`, `0x1040=0xb1`) — validated K=2048/4096/8192 × N up to 512, all correct, baked into `rknpu_sched.c`. This is the practically important single-pass: token generation issues one submit per matmul regardless of K depth.
+- **General-M large-K single-op** is gated by a **nonlinear CBUF scheduler heuristic** (rows/tile R per K: 1024→48, 2048→32, 4096→24, 8192→9) — not cleanly formularizable from a few captures. The K-split hybrid sidesteps it entirely and is already correct + fast (sub-ms submits), so this remains the production path for prefill; the single-op path is a future submit-count optimization.
+
 ## Phase 4 — Transformer ops beyond matmul
 - **M4.1 — non-matmul ops:** RoPE, attention/softmax, RMSNorm, SwiGLU. Simplest first
   pass: **matmul on NPU, everything else on CPU** (ggml hybrid graph).
