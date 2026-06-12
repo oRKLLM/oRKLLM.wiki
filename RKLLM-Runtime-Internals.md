@@ -116,6 +116,27 @@ Mapped how `librkllmrt.so` drives the NPU, to assess reusing Rockchip's NPU offl
 
 Implication for the multi-layer goal: because the NPU computes matmuls via regcmd submission and writes results back into ggml tensors, intermediate-layer residuals *are* produced — but whether marking them as graph outputs forces a host sync depends on this custom offload, and must be tested on-board (it's not the standard ggml-backend sync path).
 
+## Output-setup + graph-finalize mapping (2026-06-12)
+
+Disassembled builder #1's post-loop tail (`0x233d58`–`0x233e28`) — how the final hidden becomes the returned embedding:
+```
+0x233d78  bl 0x1b0b64        ; build final norm -> x20 = result tensor
+0x233d88  add x1, "result_norm"(0x5deb40)
+0x233dac  blr x4             ; cb(result, "result_norm", -1)
+0x233df8  blr x4             ; cb(_, "result_embd", -1)   (0x5deb50)
+0x233e08  bl 0x2bf5c4        ; graph-finalize / build_forward_expand(gf, result)  ← retains/marks output
+0x233e28  ret
+```
+So `0x2bf5c4` is the **"add this tensor to the compute graph as a retained output"** primitive (called once on the final result). The per-layer `cb(cur,"l_out",il)` callback object is at `[x19+0xf8]` (loaded repeatedly, e.g. `0x233d80`).
+
+**Refined multi-layer-capture patch design (for the next session):**
+1. In the layer loop, right after `cur` is finalized (`x24` @ `0x233ba0`), for `il ∈ {low,mid,high}` call `0x2bf5c4(gf, cur)` so those residuals are computed and retained (instead of overwritten). Need: the `gf` graph pointer's location during the loop (TBD — trace what `0x2bf5c4` takes as args at `0x233e08`: `x0`/`x1` set at `0x233e00`-`0x233e04`), and a code cave for the conditional.
+2. Patch the hidden-state extraction (`0x1cae6c` reserve + `0x1ba7c0` copy, which key off the `"result_norm"` tensor `0x1c724c`) to also emit the 3 retained tensors → `embd_size = 3×n_embd`.
+3. Confirm the NPU offload syncs the retained intermediate tensors to host (the open risk — it's not the standard ggml-backend sync path; must test on-board).
+4. Identify which of the 6 builders Qwen3 uses (`l_out` sites `0x233bac`/`0x234648`/`0x235058`/`0x235714`/`0x236270`/`0x23726c`) — patch the right one.
+
+This is the concrete worklist; each item is a separate RE+on-board-test increment.
+
 ## Practical recommendation
 
 Don't start with core dumps. Start with: (1) identify the **llama.cpp base revision** the build tracks (diff behaviour/strings against tagged llama.cpp releases near 2025-11), (2) locate the **ggml NPU-backend compute** function (it reads/writes the residual tensors), (3) prototype a hook (LD_PRELOAD on a ggml-backend symbol if one is dynamically resolved, else a trampoline) that copies the residual at chosen layer indices. This is a multi-week effort and version-fragile; weigh it against **training a single-last-layer draft head** (works within RKLLM's native 1-layer output — see the debugging page's options) which needs no runtime changes.
