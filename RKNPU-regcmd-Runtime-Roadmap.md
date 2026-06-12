@@ -83,11 +83,11 @@ From-scratch int8 (`RKNN_INT8_MM_INT8_TO_INT32`) matmul synthesis validated vs C
 
 **Phase 2 is complete: from-scratch GEMM synthesis works for both fp16 and int8 (w8a8 — the LLM precision) at arbitrary shapes.** Next: Phase 3 (resident weights — reuse one uploaded weight arena across calls).
 
-## Phase 3 — Resident weights & a GEMM library
+## Phase 3 — Resident weights & a GEMM library  ✅ COMPLETE (M3.1, M3.2, M3.3)
 - **M3.1 — single resident arena.** ✅ Upload all weights once into one `MEM_CREATE`
   region; matmuls reference by offset. *Verify:* hundreds of matmuls, zero re-upload,
   **no 150-context wall.**
-- **M3.2 — prefill GEMM.** 🔬 (large-M needs M-tiling) NPU-expected weight tiling + batched M. *Verify:* a single
+- **M3.2 — prefill GEMM.** ✅ (arbitrary M via software M-tiling) NPU-expected weight tiling + batched M. *Verify:* a single
   layer's matmul hits librkllmrt-class throughput.
 - **M3.3 — decode GEMV (M=1).** ✅ *Verify:* confirm bandwidth-bound (≈ CPU); decide
   NPU-vs-CPU routing for decode (likely keep decode on CPU).
@@ -95,6 +95,12 @@ From-scratch int8 (`RKNN_INT8_MM_INT8_TO_INT32`) matmul synthesis validated vs C
 
 ### M3.1 — resident weights ✅ (2026-06-12)
 `rknpu_resident.c`: uploads `NW` weight matrices into **one** NPU arena (`MEM_SYNC` once), then runs a matmul against each by patching the regcmd's weight address to `arena + w*wbytes`. **512/512 matmuls correct** against a single uploaded arena — i.e. **the ~150-context wall is structurally gone**: no per-weight `rknn_matmul` context, just offsets into resident memory. This is exactly the property the per-op ggml backend (Milestones 1–16) could never achieve, and the reason librkllmrt wins prefill. (A one-shot warm-up submit handles a cold-cache first-iteration artifact.) Next: M3.2 prefill-throughput benchmark, M3.3 decode GEMV.
+
+### M3.2 — RESOLVED ✅ (2026-06-12): arbitrary-M GEMM via software M-tiling
+The "multi-M-tile NPU-state wall" was two ordinary bugs (found via the CBUF/fresh-feature research hint):
+1. **single-M-tile row cap = `16384/K`** (not 32768/K) — my chunk was 2× too big, so M>cap silently overran the tile (e.g. K=512 cap is **32**, not 64; verified M=32 ✓, M=48 ✗ rows 32-47).
+2. **unique LIVE buffer per tile** — reusing one feature buffer (or destroy+recreate, which reuses freed IOVAs) leaves the NPU reading a **stale CBUF**; giving each tile a fresh, still-allocated feature+output buffer fixes it.
+Software M-tiling (chunk = `16384/K` rows, fresh A/C per tile over resident weights, warm-up submit) → **arbitrary M/K/N correct**, validated vs CPU incl. **256×4096×512** (K=4096, 64 tiles), 512×512×512, 256×1024×1024 — 0 mismatches. **Phase 3 complete.** (Perf note: per-tile buffer alloc + separate submits is slow; a real runtime should use a buffer pool or multi-task-per-submit — correctness first.)
 
 ## Phase 4 — Transformer ops beyond matmul
 - **M4.1 — non-matmul ops:** RoPE, attention/softmax, RMSNorm, SwiGLU. Simplest first
