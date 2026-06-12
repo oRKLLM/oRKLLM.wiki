@@ -170,10 +170,23 @@ The open NPU matmul **primitive set is complete and production-shaped** — both
 **Bottom line:** Phases 1–3 + perf + polish are done. The matmul layer is correct, fast, pooled, arbitrary-shape, both precisions, with optimal decode. Everything remaining is the transformer runtime (M4–M6).
 
 ## Phase 4 — Transformer ops beyond matmul
-- **M4.1 — non-matmul ops:** RoPE, attention/softmax, RMSNorm, SwiGLU. Simplest first
-  pass: **matmul on NPU, everything else on CPU** (ggml hybrid graph).
-- **M4.2 — KV cache** (host or on-NPU).
-- **M4.3 — numerics:** match quant + RoPE; *verify:* perplexity vs CPU within tolerance.
+- **M4.1 — reusable matmul library (`rknpu_mm`)** ✅ — keystone: one device handle,
+  weights packed once and kept resident, many matmuls streamed against them.
+- **M4.2 — non-matmul CPU ops** ✅ — RMSNorm, RoPE, attention/softmax, SiLU/SwiGLU.
+- **M4.3 — full decoder-layer hybrid forward** ✅ — matmul on NPU, ops on CPU; validated
+  vs a pure-CPU reference.
+- **M4.4 — KV cache + multi-layer / real-model wiring** ⏳ → folds into Phase 5 (M5).
+
+### M4.1–M4.3 — first full transformer layer on the open NPU stack ✅ (2026-06-12)
+The matmul kernels are now a **library** (`rknpu_mm.{h,c}`): `rknpu_mm_init` → `rknpu_mm_pack(K,N,B)` (pack + upload weights once, resident) → `rknpu_mm_run(w,M,A,C)` (stream activations; K-split hybrid internally, arbitrary M/K/N). On top of it, `rknpu_layer.c` runs a complete **Llama/Qwen-style decoder layer** — `h = x + Wo·Attn(RoPE(Q,K),V)`, `y = h + Wdown·(SiLU(Wgate·hn) ⊙ Wup·hn)` — with the seven big projections on the NPU and the non-matmul ops (RMSNorm / RoPE-NeoX / causal softmax / SwiGLU) on the CPU (the pragmatic hybrid graph).
+
+**Validated** against a pure-CPU reference (identical ops, CPU fp16 matmul, so the matmul engine is the only variable): H=512, NH=8, HD=64, FFN=2048, SEQ=16 → **maxabs 0.044 vs |ref|max 276 (~0.016 %, pure fp16 rounding)**. Both in the regression suite.
+
+Two bugs found while turning the standalone kernels into a reusable library:
+1. **`setr` must patch ALL matching regcmd entries, not the first.** The template carries some regs (`0x1040`) more than once and the NPU uses a *later* copy; first-match-only left a stale schedule value — wrong for multi-M-tile shapes only (single-tile masked it).
+2. **A freshly (re)allocated output buffer is cold** — its first submit returns stale data. The one-time warmup must re-fire whenever the output buffer is resized (here when N grows 512→2048 between projections), not just once per context.
+
+Both are NPU-state subtleties (not algorithm errors) — the kind of thing the standalone one-shot kernels never exercised. Next: stack layers + load a real model's weights (M5).
 
 
 ### M3.2 — prefill GEMM (large M) 🔬 (2026-06-12, refined)
