@@ -74,6 +74,29 @@ Compared the hidden-state/embeddings machinery across **v1.1.0 → v1.2.0 → v1
 
 **On core dumps:** useful for confirming the residual-buffer layout, but they don't sidestep the hard part — llama.cpp reuses one ggml residual buffer and overwrites it each layer, so the 3 intermediate layers are never simultaneously resident. Capturing them requires hooking the per-layer compute (in-loop snapshot), not reading a static address.
 
+## Layer-loop injection point for multi-layer capture (2026-06-12)
+
+Located the graph-builder layer loops via xrefs to the `"l_out"` graph-node name (`0x5deb38`): `0x233bac, 0x234648, 0x235058, 0x235714, 0x236270, 0x23726c` (one per model-arch builder; the Qwen3 one is among them). Disassembling the first builder's loop tail maps the registers needed for a multi-layer-capture patch:
+
+```
+0x233ba0  mov  x24, x0        ; x24 = cur  (this layer's output residual tensor*)
+0x233ba8  ldr  x1, [x19,#0xf8]; x1 = cb std::function object (the build callback)
+0x233bac  add  x0, x0, #0xb38 ; x0 = "l_out" name string
+0x233bb4  stp  x24, x0, [sp,#0x120]
+0x233bd8  blr  x4             ; cb(cur, "l_out", il)  — per-layer callback
+0x233bd4  add  x20, x20, #1   ; x20 = il (layer index)
+0x233be0  ldr  x0, [x19,#0x38]; x0 = n_layer (loop bound)
+0x233be8  b.le 0x233d58       ; exit when n_layer <= il
+```
+
+**This is the clean injection target.** Each layer's raw residual `cur` (x24) and index `il` (x20) pass through a callback here — exactly where llama.cpp's EAGLE/aux-hidden capture attaches. The remaining notes about *eval_callback*: the runtime does **not** link `ggml_backend_sched_set_eval_callback` (only `alloc_splits`/`split_graph`), so the post-compute per-node callback route isn't available — the build-time `cb` above is the hook.
+
+**What a working multi-layer patch still requires (the multi-week part):**
+1. A code cave / detour at `0x233bd8` (or in the `cb` body) that, for `il ∈ {low,mid,high}`, calls `ggml_set_output(cur)` so those residuals survive compute (need `ggml_set_output`'s address; the NPU backend must then sync them to host).
+2. Patch the hidden-state extraction (`llama_output_reserve` `0x1cae6c` + the copy `0x1ba7c0`) to gather the 3 marked tensors into the result buffer with `embd_size = 3×n_embd` instead of just `result_norm`.
+3. Addon side: stop the 3×-replication, consume the real 3-layer concat.
+Each step needs on-board iteration. This is a genuine multi-week effort with proper tooling (Ghidra + a hardware debugger on a dev board) — the injection point is found, but the cross-function code insertion + NPU-sync behaviour are the substantial, risky remainder.
+
 ## Practical recommendation
 
 Don't start with core dumps. Start with: (1) identify the **llama.cpp base revision** the build tracks (diff behaviour/strings against tagged llama.cpp releases near 2025-11), (2) locate the **ggml NPU-backend compute** function (it reads/writes the residual tensors), (3) prototype a hook (LD_PRELOAD on a ggml-backend symbol if one is dynamically resolved, else a trampoline) that copies the residual at chosen layer indices. This is a multi-week effort and version-fragile; weigh it against **training a single-last-layer draft head** (works within RKLLM's native 1-layer output — see the debugging page's options) which needs no runtime changes.
