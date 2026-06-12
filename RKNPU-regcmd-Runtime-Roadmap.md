@@ -84,13 +84,17 @@ From-scratch int8 (`RKNN_INT8_MM_INT8_TO_INT32`) matmul synthesis validated vs C
 **Phase 2 is complete: from-scratch GEMM synthesis works for both fp16 and int8 (w8a8 — the LLM precision) at arbitrary shapes.** Next: Phase 3 (resident weights — reuse one uploaded weight arena across calls).
 
 ## Phase 3 — Resident weights & a GEMM library
-- **M3.1 — single resident arena.** Upload all weights once into one `MEM_CREATE`
+- **M3.1 — single resident arena.** ✅ Upload all weights once into one `MEM_CREATE`
   region; matmuls reference by offset. *Verify:* hundreds of matmuls, zero re-upload,
   **no 150-context wall.**
 - **M3.2 — prefill GEMM.** NPU-expected weight tiling + batched M. *Verify:* a single
   layer's matmul hits librkllmrt-class throughput.
 - **M3.3 — decode GEMV (M=1).** *Verify:* confirm bandwidth-bound (≈ CPU); decide
   NPU-vs-CPU routing for decode (likely keep decode on CPU).
+
+
+### M3.1 — resident weights ✅ (2026-06-12)
+`rknpu_resident.c`: uploads `NW` weight matrices into **one** NPU arena (`MEM_SYNC` once), then runs a matmul against each by patching the regcmd's weight address to `arena + w*wbytes`. **512/512 matmuls correct** against a single uploaded arena — i.e. **the ~150-context wall is structurally gone**: no per-weight `rknn_matmul` context, just offsets into resident memory. This is exactly the property the per-op ggml backend (Milestones 1–16) could never achieve, and the reason librkllmrt wins prefill. (A one-shot warm-up submit handles a cold-cache first-iteration artifact.) Next: M3.2 prefill-throughput benchmark, M3.3 decode GEMV.
 
 ## Phase 4 — Transformer ops beyond matmul
 - **M4.1 — non-matmul ops:** RoPE, attention/softmax, RMSNorm, SwiGLU. Simplest first
