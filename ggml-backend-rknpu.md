@@ -113,6 +113,15 @@ gated to CPU (not supported): 1228
 3. **Perf: cache the rknn ctx + native-relayout'd weight per src0** (`B_layout=1`, relayout once at first use, keyed by the weight tensor). Today every call re-creates the ctx and re-transposes B on the CPU — fine for correctness, fatal for speed. **This must land before any benchmark is meaningful.**
 4. **GEMV-vs-GEMM benchmark** (after #3) — the decisive question: does batch-1 decode (`m=1`-ish GEMV) actually beat the CPU, or only prefill (large-M GEMM)? Determines whether this backend helps decode, prefill-only, or neither.
 
+## Milestone 6 (2026-06-12): quantized weights run on the NPU ✅
+
+`supports_op` now accepts any block-quantized `src0` that has a `to_float` (q4_0/q8_0/q4_K/…); `mul_mat` dequantizes each weight row (`ggml_get_type_traits(type)->to_float`) to fp32→fp16 and feeds the existing NPU path. `test-backend-ops -b RKNPU -o MUL_MAT`:
+```
+ran on NPU (vs CPU): 631  -> all OK   (was 181; now includes q4_0 & friends)
+gated to CPU:        778  (permuted/non-contiguous, some k_v variants)
+```
+So real LLM weights (4-bit/8-bit) now execute on the NPU and match the CPU reference. Caveat: this is **dequant→fp16** — correct and broad coverage, but it throws away the INT throughput and the memory-bandwidth win (weights still read as 4-bit but expand to fp16 on the host before the NPU). Native INT4/INT8 (`RKNN_*_INT4/INT8`) is the throughput follow-on.
+
 ## Next steps (worklist)
 
 - [x] **Memory layer** validated on hardware (Milestone 1, raw DRM `MEM_*`).
