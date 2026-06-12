@@ -66,6 +66,14 @@ This **corrects an earlier (wrong) prediction in this wiki** that bypassing the 
 
 So: the verify crash is solved by a binary patch; **Eagle-3 acceleration is still gated on the draft producing accepted tokens**, which needs either the multi-week graph-output insertion *or* — the lower-risk route — **training a single-last-layer draft head** that fits RKLLM's native 1-layer `GET_LAST_HIDDEN_LAYER` output (no runtime modification). The verify patch is necessary infrastructure for either.
 
+## Version diff (2026-06-12): no shortcut, hidden-state code is stable
+
+Compared the hidden-state/embeddings machinery across **v1.1.0 → v1.2.0 → v1.2.3** (all runtimes are on the board). The embeddings/output path is the **same standard llama.cpp code in every version** (`lctx.embd_size`, `n_outputs`, `corrupt output buffer`, single-layer); **no version exposes multi-layer/aux hidden states or eagle support**. So:
+- There is no older/newer runtime that returns the 3 layers — single-layer is fundamental.
+- Version-diffing (a good technique) here yields a useful *negative*: it rules out a version shortcut and confirms the hidden-state code is the stable upstream llama.cpp path, so it can be matched against open-source llama.cpp to understand it. To do *function-level* diffing for locating code, you'd need Ghidra **BinDiff**/Diaphora (raw byte diff of stripped 5 MB binaries is too noisy — every address shifts).
+
+**On core dumps:** useful for confirming the residual-buffer layout, but they don't sidestep the hard part — llama.cpp reuses one ggml residual buffer and overwrites it each layer, so the 3 intermediate layers are never simultaneously resident. Capturing them requires hooking the per-layer compute (in-loop snapshot), not reading a static address.
+
 ## Practical recommendation
 
 Don't start with core dumps. Start with: (1) identify the **llama.cpp base revision** the build tracks (diff behaviour/strings against tagged llama.cpp releases near 2025-11), (2) locate the **ggml NPU-backend compute** function (it reads/writes the residual tensors), (3) prototype a hook (LD_PRELOAD on a ggml-backend symbol if one is dynamically resolved, else a trampoline) that copies the residual at chosen layer indices. This is a multi-week effort and version-fragile; weigh it against **training a single-last-layer draft head** (works within RKLLM's native 1-layer output — see the debugging page's options) which needs no runtime changes.
