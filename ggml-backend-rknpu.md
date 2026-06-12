@@ -199,6 +199,26 @@ All three backends registered in one ggml build (CPU + RKNPU + Vulkan/Mali). `th
 ### Can we split tensors across CPU/GPU/NPU? — answered
 Yes, at op granularity. ggml's `ggml_backend_sched` routes each op to a registered backend via `supports_op`, inserting cross-backend copies. With all three registered (as here), the optimal policy is an **`offload_op` that sends large-M (prefill) MUL_MAT to the NPU and leaves decode/GEMV on the CPU** — Mali unused for matmul. (No intra-op tensor parallelism: one op runs on one backend.)
 
+## Milestone 12 (2026-06-12): sustained vs burst decode — the ranking flips ✅
+
+A 30-iteration burst of a sub-ms op measures **cold/idle clocks + per-op overhead**, not steady state. Sustained (18 s per backend, per-second windows) tells a different story. Decode GEMV `q4_0 [2048×2048]`:
+
+| | burst (M11) | **sustained 18 s** | trend |
+|---|---|---|---|
+| GPU (Mali) | 0.94 ms (worst) | **0.331 ms / 3024 it/s** (best) | ramps cold→warm |
+| CPU | 0.48 ms (best) | 0.474 ms / 2108 it/s | rock steady |
+| NPU | 0.85 ms | 1.215 ms / 823 it/s (worst) | **degrades ~14%** after ~13 s |
+
+- **The burst conclusion was wrong for the GPU.** Cold, Mali is slowest; warm (sustained), it's **fastest** — a 3× swing from DVFS ramp-up. The burst never let it clock up.
+- **Temps stayed 40–47 °C over 54 s** → this is DVFS warm-up, **not thermal throttling**. A multi-minute run would be needed to expose real thermal limits.
+- **The NPU mildly degrades** under sustained tiny-op load (~14% after 13 s) — slowest of the three for sustained decode.
+
+**Caveat (don't over-read this):** it's *one* 2 MB matmul (q4_0). At 0.33 ms that's ~6 GB/s — **dispatch/throughput-bound, not aggregate-bandwidth-bound**. Real full-model decode reads the *whole model* (GBs) per token across many matmuls, which IS bandwidth-bound — there the three units converge toward the shared-DRAM ceiling, so the per-matmul GPU win may not fully translate. But the lesson holds: **measure sustained, not burst**, and the GPU is far more competitive for decode than the burst implied.
+
+### Revised split picture
+- **Prefill → NPU** (8.8 ms, 6.5× CPU) — unchanged, decisive.
+- **Decode →** sustained, **GPU(Mali) ≈ 0.33 ms beats CPU 0.47 ms**; NPU worst. So a 3-way `offload_op` could even use Mali for decode and NPU for prefill — though full-model bandwidth effects must be measured with a real model (llama-bench) before committing.
+
 ## Next steps (worklist)
 
 - [x] **Memory layer** validated on hardware (Milestone 1, raw DRM `MEM_*`).
