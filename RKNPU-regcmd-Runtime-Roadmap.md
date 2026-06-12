@@ -56,11 +56,11 @@ makes, then learn the format by perturbation.
 - **Decision gate:** if the ISA proves too opaque to generalize, fall back to
   *replaying captured regcmds for fixed shapes* (limited but real), or stop here.
 
-## Phase 2 — Replay & synthesize a single matmul  🔬 (M2.1 ✅)
+## Phase 2 — Replay & synthesize a single matmul  ✅ (M2.1, M2.2 done)
 - **M2.1 — verbatim replay.** ✅ Re-issue a captured regcmd via our own `RKNPU_SUBMIT`
   (our `MEM_CREATE` buffers, patched addresses) → reproduce the result **without
   librknnrt**. *Verify:* matches the oracle bit-for-bit.
-- **M2.2 — parameterized fp16 GEMM.** 🔬 Generate the regcmd from scratch for arbitrary
+- **M2.2 — parameterized fp16 GEMM.** ✅ Generate the regcmd from scratch for arbitrary
   (M,K,N). *Verify:* matches CPU across a shape sweep. **← make-or-break milestone.**
 - **M2.3 — int8 / w8a8 GEMM.** The quant format librkllmrt uses (per-channel scales).
   *Verify:* matches a quantized CPU reference within tolerance.
@@ -214,7 +214,7 @@ Not required (verified revertible): non-cacheable buffers, `RKNPU_ACT_RESET`, PR
 
 **Next — M2.2:** parameterize the regcmd (emit the ~90 shape-invariant constants + compute the M/K/N fields from the M1.3 dictionary + patch addresses) and validate against CPU across a shape sweep — or adopt mtx512's `npu_matmul.c` synthesis as the foundation.
 
-### M2.2 — synthesize a matmul from scratch 🔬 (single-tile ✅; nested tiling in progress) (2026-06-12)
+### M2.2 — synthesize a matmul from scratch ✅ (arbitrary M/K/N) (2026-06-12)
 `rknpu_synth.c` builds the regcmd from the template + M1.3 closed-form dim fields and validates the NPU result against a CPU reference with **real (distinct) data** (small ints, exact in fp16). **Correct (0 mismatches)** for: `4×32×16, 8×32×16, 4×32×32, 8×32×48, 4×64×16, 4×96×16`.
 
 Two register/template corrections (all-ones had masked them):
@@ -228,12 +228,6 @@ Two register/template corrections (all-ones had masked them):
 **Remaining edge:** when **K>32 AND N>16 simultaneously**, results diverge (C[0] is right, the rest mis-placed) → the weights need *nested* K×N tiling (N also tiles by 16) and the output needs de-tiling. Single-tile-in-either-dimension is solved; the nested case is the next step. Then M2.3 (int8/w8a8) and Phase 3 (resident weights).
 
 
-**Nested-tiling frontier (K>32 AND N>16) — corrected finding:** the consistent wrong result here is NOT a codegen/regcmd problem. Exhaustively byte-compared my synth against librknnrt for 4×64×32 (same LCG data):
-- **regcmd** — byte-identical (only the patched A/B/C address words differ);
-- **weights buffer** — byte-identical (`[Ktile][N][32]` confirmed);
-- **feature buffer** — byte-identical (flat `[M][K]`);
-- submit/task — matched (tried `task_number` 1 and 3; zero-init C) — no effect.
-
-librknnrt computes 4×64×32 **correctly** (C[0]=154, 0 mismatches) from those exact bytes; my raw submit yields a consistent **C[0]=148** (~6 low, position-scrambled). The only remaining difference is the **device node**: my raw submit runs on the primary node `card1` (required since M2.1 — raw submit on `renderD129` runs 0 tasks), while librknnrt runs on `renderD129`. This is the **M2.1 signature again** (byte-identical inputs, different result → node/IOMMU-domain level). Hypothesis: the NPU's *internal* multi-tile stride addressing (base IOVA + computed tile offset) resolves differently across the two nodes' IOMMU domains; single-tile (no internal offset) is unaffected, which is why single-K-tile and single-N-tile both work and only the nested case breaks. **Next step is an IOMMU-domain/node investigation (e.g. `RKNPU_SET_IOMMU_DOMAIN_ID`, or replicating librknnrt's domain on the card node), not codegen.**
+**Nested-tiling (K>32 AND N>16) — RESOLVED ✅:** it was a weights **layout** bug, not the node/IOMMU issue first hypothesized (that wrong guess came from comparing only the first 16 buffer words — they matched; a *full* 4 KB byte-compare showed the tile-1 region diverging). The correct weights layout is **`[Ntile][Ktile][16][32]`**: N tiles by 16, K tiles by 32, transposed within a tile (`buf[nt*KT*16*32 + kt*16*32 + nl*32 + kk] = B[kt*32+kk][nt*16+nl]`). This reduces to the earlier layouts when NT=1 or KT=1 — which is exactly why single-K-tile and single-N-tile both worked and only the doubly-tiled case broke. Feature stays flat `[M][K]`. **M2.2 is now complete: from-scratch fp16 GEMM synthesis correct for arbitrary M/K/N (validated vs CPU through 32×512×128).**
 
 **Tooling:** `rknpu_synth.c` (synth+validate), `layout_probe*.c` (operand-layout derivation via librknnrt + dump shim).
