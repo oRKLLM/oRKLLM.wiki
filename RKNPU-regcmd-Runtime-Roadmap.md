@@ -102,6 +102,10 @@ From-scratch int8 (`RKNN_INT8_MM_INT8_TO_INT32`) matmul synthesis validated vs C
 - **M4.2 — KV cache** (host or on-NPU).
 - **M4.3 — numerics:** match quant + RoPE; *verify:* perplexity vs CPU within tolerance.
 
+
+### M3.2 — prefill GEMM (large M) 🔬 (2026-06-12)
+Large-M (M>~8) currently diverges. Verified for M=128: the **regcmd byte-matches** librknnrt (no M-tile registers), and with uniform per-row probes the **feature is flat `[M][K]`** (rows in order) and the **output C is flat `[M][N]`** (row m = K·m). Yet random-data M=128 gives C[0] correct, rest wrong — the same "uniform-matches, random-diverges" signature that the nested K×N case had, i.e. a subtle M-blocking layout the constant-row probe can't expose. Resolution is the same proven method (full byte-compare synth-vs-librknnrt buffers with identical random data → localize → decode), not yet done. Decode GEMV (M=1, M3.3) and small-M prefill already work, so this is the large-batch prefill edge.
+
 ## Phase 5 — Integrate into the ggml / llama.cpp fork
 - **M5.1 — resident-regcmd GEMM in the ggml-rknpu backend**, replacing the
   rknn_matmul path. *Verify:* prefill re-benchmark vs librkllmrt (target: close 134).
