@@ -1,1 +1,15 @@
-Welcome to the oRKLLM wiki!
+# oRKLLM Wiki
+
+Engineering investigations, hardware research, and findings for **oRKLLM** — the OpenAI-compatible LLM inference server for Rockchip NPU platforms (RK3576 / RK3588).
+
+> **For architecture, setup, deployment, and API reference, see [`AGENTS.md`](https://github.com/oRKLLM/oRKLLM/blob/main/AGENTS.md) and [`README.md`](https://github.com/oRKLLM/oRKLLM/blob/main/README.md) in the repo.** This wiki is for *investigations and findings* — empirical hardware research, debugging sessions, and conclusions that inform the code but don't belong in the architecture docs.
+
+## Investigations & Findings
+
+- **[NPU Inference Optimization](NPU-Inference-Optimization)** — speculative decoding, `prefillAndCache`, FP8 KV cache verdict, the reverse-engineered `.rkllmcache` format.
+- **[NPU Parallelism and Eagle-3 Feasibility](NPU-Parallelism-and-Eagle3-Feasibility)** — NPU core count, parallel inference, `GET_LOGITS` constant-time scaling, Eagle-3 feasibility verdict and implementation.
+- **[Eagle-3 Debugging Session — 2026-06-11](Eagle3-Debugging-Session-2026-06-11)** — why Eagle-3 hung forever on the NPU and never used the GPU; four root-cause bugs (safetensors parser, FINISH-state hang, IPC serialization, embd mismatch).
+
+## Contributing
+
+- **[Recording Investigation Notes](Recording-Investigation-Notes)** — how and when to add findings to this wiki (and what stays in `AGENTS.md`).
