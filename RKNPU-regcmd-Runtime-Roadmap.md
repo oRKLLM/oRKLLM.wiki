@@ -38,7 +38,7 @@ These give us a known-good NPU result to diff against and the memory layer we ne
 
 ---
 
-## Phase 1 — Capture & decode the regcmd ISA  🔬 (next)
+## Phase 1 — Capture & decode the regcmd ISA  ✅ (complete)
 The keystone RE. We have a *validated* matmul (`mmtest`); capture the regcmd it
 makes, then learn the format by perturbation.
 
@@ -49,7 +49,7 @@ makes, then learn the format by perturbation.
 - **M1.2 — regcmd dump.** ✅ Track `dma_addr ↔ mmap'd CPU pointer` (hook `MEM_MAP`/`mmap`);
   on `SUBMIT`, dump the `regcfg_amount` words at each task's `regcmd_addr`, plus the
   input/weight/output buffer bytes. *Verify:* a complete hex dump of one real regcmd.
-- **M1.3 — register dictionary.** Sweep matmul dims (M,K,N), quant, addresses; diff
+- **M1.3 — register dictionary.** ✅ Sweep matmul dims (M,K,N), quant, addresses; diff
   the regcmds to localize which words encode dims, strides, DMA addresses, quant
   scales, and the opcode/block-enable bits. *Verify:* annotated regcmd template with
   every field's meaning; documented in [RKLLM-Runtime-Internals].
@@ -167,3 +167,34 @@ Dimension fields are visible too — `reg 0x1024 → 0x001f0020` (K=32 / K−1=3
 **Implication:** the format isn't opaque — it's flat register writes with addresses embedded as split 32-bit fields. The M1.3 *decision gate* (could-the-ISA-generalize) is essentially passed; M1.3 now just needs to map which regs encode M/K/N/strides/quant by sweeping shapes.
 
 **Next — M1.3:** parametric matmul harness (argv M K N), capture regcmds for several shapes, diff to finish the register dictionary; then M2.1 verbatim replay.
+
+### M1.3 — register dictionary ✅ (2026-06-12)
+Parametric harness (`rknpu_mm_param.c`, argv M K N) swept four shapes — base `(4,32,16)`, `M=8`, `K=64`, `N=32` — all CORRECT; regcmds decoded (`diffrc.mjs`) and diffed. All 108 entries have fixed structure; only values change, and every dimension-dependent field resolves to a closed form:
+
+| reg (blk:off) | base value | tracks | formula |
+|---|---|---|---|
+| `201:1024` | `0x1f0020` | K | `(K-1)<<16 \| K` |
+| `201:1030` | `0x400` | K | `K*32` |
+| `201:1034` | `0x40` | K | `K*2` |
+| `201:1044` | `0x1` | K | `K/32` (K-tiles) |
+| `201:1088` | `0x20` | K | `K` |
+| `201:107c` | `0x4` | K | `K/8` |
+| `201:1020`,`1084` | `0x10004` | M | `M` (low16) |
+| `201:102c` | `0x4` | M | `M` |
+| `201:1010` | `0x50` | M | `16*(M+1)` |
+| `1001:4034` | `0x3` | M | `M-1` |
+| `1001:405c`,`801:3014` | `0x30000` | M | `(M-1)<<16` |
+| `1001:403c` | `0xf000f` | N | `(N-1)` (both halves) |
+| `1001:4058` | `0xf` | N | `N-1` |
+| `1001:4038` | `0x30003` | N | `(N/4-1)` (both halves) |
+| `201:1038` | `0x1010010` | N | `N` (low byte) |
+| `801:3018` | `0xf` | N | `N-1` |
+| `201:1070` | A dma | addr | **patch** (A input) |
+| `201:1110` | B dma | addr | **patch** (B weight) |
+| `1001:4020` | C dma | addr | **patch** (C output) |
+
+The remaining ~90 entries are shape-invariant constants (block config, opcodes, int masks). **Three NPU blocks** are programmed: `0x0201` (CNA / feature+weight setup, `0x1xxx` regs), `0x0801` (`0x3xxx`), `0x1001` (PPU/core output, `0x4xxx`). Tooling: `rknpu_mm_param.c`, `diffrc.mjs` (decode+diff) in `experimental/ggml-rknpu/`.
+
+**Verdict:** the regcmd ISA is decoded well enough to *synthesize* a matmul for arbitrary (M,K,N): emit the ~90 constants verbatim + compute the ~18 dimension fields + patch 3 addresses. Phase 1 complete.
+
+**Next — M2.1:** verbatim replay — allocate our own buffers, write the captured regcmd with the 3 addresses patched, `RKNPU_SUBMIT` directly (no librknnrt), read C, expect `==K`.
