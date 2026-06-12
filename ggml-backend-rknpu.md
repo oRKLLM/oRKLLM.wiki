@@ -237,6 +237,32 @@ A 30-iteration burst of a sub-ms op measures **cold/idle clocks + per-op overhea
 - **Prefill → NPU** (8.8 ms, 6.5× CPU) — unchanged, decisive.
 - **Decode →** sustained, **GPU(Mali) ≈ 0.33 ms beats CPU 0.47 ms**; NPU worst. So a 3-way `offload_op` could even use Mali for decode and NPU for prefill — though full-model bandwidth effects must be measured with a real model (llama-bench) before committing.
 
+## Milestone 13 (2026-06-12): REAL-MODEL llama-bench — the decisive verdict ✅
+
+The microbenchmarks (single matmul, warm/cached/reused) all flattered the accelerators. A real model settles it. `llama-bench`, Qwen2.5-0.5B q4_0, RK3588:
+
+| config | prefill pp128 (t/s) | decode tg32 (t/s) |
+|---|---|---|
+| **CPU only** | **351** | **56.8** |
+| CPU + RKNPU prefill (MIN_M=16) | 339 (*slower*) | 56.8 |
+| RKNPU all ops (MIN_M=0) | 330 | 57.0 |
+| Vulkan / Mali | 62 | 30.7 |
+
+**Plain CPU wins decisively — both prefill and decode. Neither accelerator helps:**
+- **RKNPU prefill offload is *slower* than CPU** (339 vs 351). The synthetic prefill win (Milestone 7/10: 8.8 ms, 6.5× CPU) was an artifact of **reusing one already-uploaded weight**. A real prefill pass touches every weight *once* → cache miss → dequant+upload dominates → no win. Weights can't stay NPU-resident (ctx limit ~150, LRU cap), so there's no amortization.
+- **Decode `tg` is identical with RKNPU on or off (56.8).** ggml's scheduler only offloads *large* ops to ACCEL backends, so M≈1 decode GEMVs stay on the CPU regardless of `supports_op` — which is also the right call (NPU/GPU lose decode).
+- **Vulkan/Mali is much slower** for the real model (pp 62, tg 30.7) — the per-op dispatch/sync overhead across a real graph swamps the single-warm-matmul advantage seen in the microbench.
+
+### The honest conclusion of the whole effort
+A from-scratch `ggml_backend_rknpu` is **real, correct, and works** (Milestones 1–12) — but on real LLM inference on RK3588 it **does not beat the CPU**, and neither does the Mali GPU via Vulkan. Root causes are structural, not bugs:
+1. Per-op matmul offload can't keep weights NPU-resident → re-upload dominates (the NPU's advantage needs weights staged once, which doesn't fit).
+2. Decode is bandwidth-bound on shared LPDDR; the CPU has the least overhead.
+3. The single-matmul/sustained microbenchmarks were misleading vs end-to-end.
+
+**For NPU-accelerated LLMs on RK3588, Rockchip's full-model `librkllmrt` remains the only path that delivers** — it stages the whole model on the NPU once and pipelines it, exactly avoiding the per-op upload problem. A per-op ggml backend is a validated dead end for *speed* on this chip; its only remaining value would be running *open* llama.cpp features the closed runtime lacks, accepting CPU-class speed.
+
+**Lesson (for the wiki): benchmark the real workload.** Burst → sustained → single-matmul → full-model each flipped the conclusion; only the real-model `llama-bench` is ground truth.
+
 ## Next steps (worklist)
 
 - [x] **Memory layer** validated on hardware (Milestone 1, raw DRM `MEM_*`).
