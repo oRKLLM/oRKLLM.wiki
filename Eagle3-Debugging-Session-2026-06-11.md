@@ -26,7 +26,7 @@ The combination of an isolated component probe + targeted live tracing was decis
 | 1 | **Safetensors parser rejects `__metadata__`** | Draft head never loads → GPU never runs | Fixed in `vk_eagle.hpp` |
 | 2 | **Loop waits for a FINISH callback that never comes** | Infinite hang at step 0; NPU pegged, GPU never reached | Fixed in `eagle.js` |
 | 3 | **`fork()` without advanced serialization** | `hidden_states`/`logits` Float32Arrays mangled across worker→main IPC | Fixed in `pool.js` |
-| 4 | **Hidden-state dim mismatch** | RKLLM returns `embd=10240`, head expects `2560` → `forward()` returns empty → CPU-placeholder fallback | Identified — architectural |
+| 4 | **Hidden-state dim mismatch → then: VL hidden states are zero** | `forward()` returns empty; root cause is RKLLM bug #462 — Qwen3-VL `GET_LAST_HIDDEN_LAYER` zeroes all but the first ~4 tokens | Investigated 2026-06-12 — **blocked upstream** (see below) |
 
 ### #1 — Safetensors parser rejects `__metadata__` (`unexpected field: format`)
 
@@ -80,7 +80,44 @@ Once the loop ran, the trace showed:
 [Eagle-3] vulkanDraft failed: Eagle-3 forward pass failed — using placeholder
 ```
 
-This is architectural, not a one-line fix. The draft head (and `run_draft`, which hard-codes `EMBD` for the hidden layout) expects a 2560-dim per-token hidden vector; RKLLM hands back 10240. Open question: what is the 10240 layout (concatenated layers? padded representation?), which 2560-slice the head needs, and whether this head is even matched to this target. **Until resolved, Eagle-3 cannot accelerate on this model** — it will load, run on the GPU, then reject every batch and fall back to CPU.
+This is architectural, not a one-line fix. The draft head (and `run_draft`, which hard-codes `EMBD` for the hidden layout) expects a 2560-dim per-token hidden vector; RKLLM hands back 10240. **Until resolved, Eagle-3 cannot accelerate on this model** — it will load, run on the GPU, then reject every batch and fall back to CPU. The root cause was pinned down the next day — see below.
+
+## #4 root-cause investigation (2026-06-12)
+
+Goal: figure out the 10240 layout and which 3×2560 slice the head's `fc [2560, 7680]` wants — then discover the slicing is moot.
+
+**Head architecture (from its safetensors header):** `fc.weight [2560, 7680]` (EAGLE-3's 3-layer low/mid/high concat → 2560), `self_attn.q_proj [4096, 5120]` (5120 = 2×2560 = `[embedding, fused_feature]`), `lm_head [32000, 2560]`, `d2t I64[32000]`, `t2d BOOL[151936]`, mlp intermediate 9728. Standard EAGLE-3. Base `Qwen3-VL-4B-Instruct`: hidden 2560, 36 layers, intermediate 9728 (matches).
+
+**Research (rknn-llm + EAGLE-3 paper):** RKLLM documents nothing about a 4×hidden `GET_LAST_HIDDEN_LAYER`. EAGLE-3 concatenates **3** aux layers (`fc` = 3×hidden) and the decoder layer separately takes `2×hidden = [token_embedding, fused]`. Best inference for the 4 blocks: **3 aux hidden layers + 1 token-embedding block**. Crucially, the research surfaced **rknn-llm issue #462: Qwen3-VL `last_hidden_layer` comes back all zeros.**
+
+**On-board capture (decisive).** With the IPC fix (#3) delivering the buffer intact, dumped the real `GET_LAST_HIDDEN_LAYER` output for a `hi` prompt (`embd=10240`, `ntok=17`) and counted nonzeros per token:
+
+```
+token 0-3 : nonzero = 10240/10240   (fully populated)
+token 4   : nonzero =  2560/10240   (one block)
+token 5-16: nonzero =      0/10240   (ALL ZERO)
+```
+
+Only the first ~4 prompt tokens carry data; **the last token (position 16) — the one the draft head reads to predict the next token — is entirely zero.** So the slicing question is moot: the draft input is zeros no matter which blocks we pick. This is issue #462 manifesting as "first few positions filled, rest zeroed."
+
+**Control — non-VL model works.** Loaded `Qwen3-1.7B-Base` (non-VL) standalone and ran `GET_LAST_HIDDEN_LAYER`:
+
+```
+embd = 2048  (= 1× hidden, a single last layer — NOT 4×)
+all 27 tokens: nonzero = 2048/2048   (fully populated)
+```
+
+Two conclusions: (1) the zero-hidden bug is **Qwen3-VL-specific** (the runtime works fine on a normal model); (2) RKLLM's *standard* `GET_LAST_HIDDEN_LAYER` returns only **one** layer (`embd = hidden_size`) — which is exactly why the addon's v1 approximation replicates the last layer 3×. The VL model's `10240 = 4×2560` is special: it's an **EAGLE-exported** model that genuinely captures the 4 blocks EAGLE-3 needs, but the VL runtime path zeroes all positions past the first ~4.
+
+### Verdict on #4
+
+Eagle-3 with this head **cannot work on this Qwen3-VL target** until RKLLM fixes #462 — there is no API to obtain non-zero last-token hidden states for Qwen3-VL. The addon dim-mismatch (`embd != 2560`) is a real but secondary issue; even fixing it to slice the 10240 correctly would feed zeros. Resolution paths, best first:
+
+1. **Upstream fix for #462** (Qwen3-VL hidden states) — out of our control; track the issue. If fixed, the VL model's 10240 should give the real 3-aux-layers + embedding, and the addon can slice them properly (no v1 approximation needed) — the optimistic outcome.
+2. **Use a non-VL EAGLE-3 head + non-VL target** (e.g. a Qwen3-4B head, hidden 2560). `GET_LAST_HIDDEN_LAYER` works there, but returns only **1** layer — so the head must be trained to take the last layer (the v1 approximation as a *design*, not a hack), since RKLLM can't supply the 3-layer concat for normal models.
+3. **Drop the GPU draft for Medusa-style heads** that predict from a single last-layer hidden (no 3-layer concat requirement) — better matched to what RKLLM actually exposes for normal models. (See the Medusa note in [NPU Parallelism and Eagle-3 Feasibility](NPU-Parallelism-and-Eagle3-Feasibility).)
+
+The addon's `EMBD=2560` assumption + 3×-replication should still be reworked into a configurable target-width + real slice once a working hidden-state source exists — but it's not worth doing until #462 is fixed or a non-VL path is chosen.
 
 ## Outcome
 
@@ -97,6 +134,9 @@ This is architectural, not a one-line fix. The draft head (and `run_draft`, whic
 ## Follow-ups
 
 - [x] Apply #3: `fork(..., { serialization: 'advanced' })` in `pool.js`. *(done 2026-06-11)*
-- [ ] Resolve #4: determine the 10240 hidden layout and the correct 2560 slice (or confirm the head is mismatched / needs retraining on last-layer features).
+- [x] Investigate #4: root cause is rknn-llm **issue #462** — Qwen3-VL `GET_LAST_HIDDEN_LAYER` returns zeros for all but the first ~4 tokens; non-VL models work and return a single layer. *(2026-06-12)*
+- [ ] Track [rknn-llm #462](https://github.com/airockchip/rknn-llm/issues/462); re-test the VL 10240 path once fixed.
+- [ ] Decide the Eagle-3 direction: wait on #462 (VL), pivot to a non-VL head/target (single-layer-trained), or pursue Medusa (single last-layer heads, better matched to RKLLM's normal `GET_LAST_HIDDEN_LAYER`).
+- [ ] Rework the addon's `EMBD=2560` + 3×-replication into a configurable target-width + real slice — only once a working non-zero hidden-state source exists.
 - [ ] Add a minimum-acceptance guard so Eagle-3 falls back to plain generate instead of grinding on full per-token KV rollback.
 - [ ] Benchmark the real Mali draft-head forward (~2250 ms measured for k=5) against the NPU verify window before trusting the 3.73× feasibility figure.
