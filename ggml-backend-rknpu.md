@@ -146,6 +146,23 @@ E RKNN: rknn_matmul_create_dynamic_shape, unsupported matmul dtype :
 ```
 So the bandwidth-optimal **4-bit-weight-direct path is a hard platform limitation** of this RK3588/librknnrt, not a config issue. NPU quant options reduce to: **dequant→fp16** (have it; no bandwidth win) or **int8×int8** (prefill win, needs activation int8 quant). Decode stays CPU-bound either way.
 
+## Milestone 9 (2026-06-12): correct weight cache + the per-call-overhead finding ✅
+
+The weight cache is now implemented correctly — prepared fp16 `B` stored on `src0->extra` (per tensor object), gated to leaf weights (`op==NONE`, single-plane). This fixes the earlier stale-hit bug: ggml zeroes a recycled tensor struct (`extra==NULL`) → cache miss → recompute, so no wrong results. Validated: **631 NPU cases, 0 failures**.
+
+Backend-level benchmark (`experimental/ggml-rknpu/cache_bench.cpp`), `q4_0 [2048×2048]`, per-call MUL_MAT:
+
+| | call 1 (miss) | steady (cache hit) | CPU |
+|---|---|---|---|
+| decode GEMV (M=1) | 160 ms | **38.8 ms** | 0.44 ms |
+| prefill GEMM (M=256) | 147 ms | **48.6 ms** | 56.5 ms |
+
+- **The cache works**: it removed the ~120 ms `q4_0` dequant from every call (160→38.8 ms).
+- **But it exposed the next bottleneck**: steady-state ~38 ms vs ~1 ms for the standalone pre-loaded matmul (Milestone 7). The gap is **per-call `rknn_matmul_create` + the 8 MB weight upload into NPU memory**, which the backend still redoes every call. The host-side `B` is cached; the *device-side* ctx + B-mem are not.
+- **Two hard truths from the CPU column:** (1) decode GEMV — even at the standalone ~1 ms ceiling, the NPU **loses to the CPU's 0.44 ms**; quant/cache can't fix that. (2) prefill GEMM — NPU ceiling ~8 ms vs CPU 56 ms is a **~7× win**, but only if the per-call ctx+upload overhead is eliminated.
+
+**Conclusion:** the correct weight cache is necessary but not sufficient. The remaining work to realize the prefill win is a **persistent rknn ctx + device weight-mem cache** keyed by `(weight, M, Kp, Np)` — upload the weight to NPU memory once, reuse the ctx across calls. With that, prefill should approach the ~8 ms ceiling and beat the CPU; decode stays on the CPU regardless. This is the concrete next step.
+
 ## Next steps (worklist)
 
 - [x] **Memory layer** validated on hardware (Milestone 1, raw DRM `MEM_*`).
