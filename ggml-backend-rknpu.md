@@ -104,42 +104,22 @@ gated to CPU (not supported): 1228
 ```
 **181 cases now execute on the NPU and match the CPU reference** (was 0 in v0). The 1228 still on CPU are: quantized weights (q4_0/q8_0/…), permuted/non-contiguous (`per=[0,2,1,3]`), and some batched cases — all correctly gated. Incremental rebuild after editing the backend: **~5 s** (ccache + make).
 
-### How to go beyond v1 (the remaining steps)
+## Status of the four "go beyond" steps (2026-06-12)
 
-1. **Quantized weights (INT4/INT8) — the big LLM win, next.** Most real weights are `q4_0/q4_K/q8_0`. Two sub-routes:
-   - *Dequant→fp16* (easy, low value): `ggml_get_type_traits(type)->to_float` the block-quant weight to fp16, feed the existing fp16 path. Works for any quant, but loses the NPU's INT throughput and the memory-bandwidth win.
-   - *Native INT4/INT8* (`RKNN_FLOAT16_MM_INT4_TO_FLOAT32` / `INT8_MM_INT8`): repack ggml quant blocks → RKNN native layout (`rknn_B_normal_layout_to_native_layout`, C2 packing, N→64B for INT4) + per-group scales (`B_quant_type=2`, `group_size`). This is the real path; the byte-exact native layout is the hard, under-documented part.
-2. **Permuted / non-contiguous src** — handle `nb`-strided access (or insist the scheduler inserts a CONT) so attention's permuted matmuls qualify.
-3. **Perf: cache the rknn ctx + native-relayout'd weight per src0** (`B_layout=1`, relayout once at first use, keyed by the weight tensor). Today every call re-creates the ctx and re-transposes B on the CPU — fine for correctness, fatal for speed. **This must land before any benchmark is meaningful.**
-4. **GEMV-vs-GEMM benchmark** (after #3) — the decisive question: does batch-1 decode (`m=1`-ish GEMV) actually beat the CPU, or only prefill (large-M GEMM)? Determines whether this backend helps decode, prefill-only, or neither.
+| Step | Status |
+|---|---|
+| 1. Arbitrary K/N (padding) | ✅ done (Milestone 5) |
+| 1. Batched/broadcast planes | ✅ done (Milestone 5) |
+| 1. F16/F32 in/out | ✅ done (Milestone 5) |
+| 3a. **Quantized weights** (q4_0/q8_0/… via dequant→fp16) | ✅ done (Milestone 6) — 631 NPU cases, all match CPU |
+| 2. **Permuted/non-contiguous activations** (src1) | ✅ stride-aware A-fill; weights (src0) stay contiguous |
+| 4. **GEMV-vs-GEMM benchmark** | ✅ done (Milestone 7) — prefill 548 / decode 8 GFLOP/s → hybrid |
 
-## Milestone 6 (2026-06-12): quantized weights run on the NPU ✅
-
-`supports_op` now accepts any block-quantized `src0` that has a `to_float` (q4_0/q8_0/q4_K/…); `mul_mat` dequantizes each weight row (`ggml_get_type_traits(type)->to_float`) to fp32→fp16 and feeds the existing NPU path. `test-backend-ops -b RKNPU -o MUL_MAT`:
-```
-ran on NPU (vs CPU): 631  -> all OK   (was 181; now includes q4_0 & friends)
-gated to CPU:        778  (permuted/non-contiguous, some k_v variants)
-```
-So real LLM weights (4-bit/8-bit) now execute on the NPU and match the CPU reference. Caveat: this is **dequant→fp16** — correct and broad coverage, but it throws away the INT throughput and the memory-bandwidth win (weights still read as 4-bit but expand to fp16 on the host before the NPU). Native INT4/INT8 (`RKNN_*_INT4/INT8`) is the throughput follow-on.
-
-## Milestone 7 (2026-06-12): benchmark — the GEMV-vs-GEMM verdict ✅
-
-Steady-state NPU matmul, FP16, weight pre-loaded (`experimental/ggml-rknpu/rknpu_bench.c`):
-
-| Workload | shape | NPU throughput |
-|---|---|---|
-| **decode** GEMV (proj) | M=1, K=2048, N=2048 | **8.1 GFLOP/s** (1.04 ms/call) |
-| decode GEMV (ffn up) | M=1, N=5504 | 9.0 GFLOP/s |
-| decode GEMV (lm_head) | M=1, N=32000 | 10.9 GFLOP/s |
-| **prefill** GEMM | M=256, K=2048, N=2048 | **442 GFLOP/s** |
-| prefill GEMM | M=512 | **548 GFLOP/s** |
-
-**~60× gap between prefill (GEMM) and decode (GEMV).** The conv/MAC array is starved at batch-1 (decode is a memory-bound matrix-vector product), but near-peak for large-M GEMM (prefill processes the whole prompt at once). This empirically reproduces the wall that [marty1885](https://clehaxze.tw) and Tomeu Vizoso describe.
-
-**Verdict:** an RKNPU ggml backend is **worthwhile for prefill** (offload prompt processing → faster time-to-first-token) and **not for decode** (~8 GFLOP/s loses to a multi-core A76 CPU; keep decode on CPU). The natural design is a **hybrid `offload_op` policy**: route large-M MUL_MAT (prefill) to the NPU, leave M≈1 GEMV (decode) on the CPU.
-
-### Perf note (Step 3, weight cache)
-A cross-call weight cache keyed by `src0->data` was tried and reverted — it caused 316 `test-backend-ops` failures because ggml reuses leaf/compute buffers across tensors (stale `B` returned for a different weight at the same address). The dequant+transpose of `B` is the per-call integration overhead; a *safe* per-weight cache must hang off the tensor/buffer (an `extra`/buffer hook with a free path), not a raw pointer map. The benchmark above sidesteps this by pre-loading the weight, so it measures the true steady-state matmul cost.
+### Remaining (next session)
+- **Safe per-weight cache** (Step 3 proper): hang the dequant'd/relayout'd `B` off the weight tensor (`extra`/buffer hook with a free path), not a raw pointer map — turns the per-call `O(N·K)` weight prep into a one-time cost. Required before the backend is usable in a real run (decode would otherwise re-prep weights every token). The data-ptr cache was tried and reverted (stale-buffer hazard).
+- **Native INT4/INT8** (`RKNN_FLOAT16_MM_INT4`): repack ggml quant blocks → RKNN native layout + group scales, to keep the 4-bit memory-bandwidth win instead of expanding to fp16.
+- **Hybrid `offload_op`**: route only large-M (prefill) MUL_MAT to the NPU per the benchmark verdict.
+- src0-permuted weights (rare) and remaining gated types.
 
 ## Next steps (worklist)
 
