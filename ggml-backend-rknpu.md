@@ -74,7 +74,20 @@ Clean compile + link, no errors. The backend is a real, registered ggml device.
 
 **MUL_MAT mapping** (v0): ggml `dst = src1 · src0ᵀ` → rknn `C[M,N] = A[M,K] · B[K,N]` with `A=src1` (M=ne11, K=ne10), `B=src0ᵀ` (K,N), `C→dst`. `supports_op` claims `MUL_MAT` only for FP16 weights × F32 activations, 2D, contiguous, `K%32==0 && N%16==0` (RK3588 fp16 alignment); the scheduler keeps everything else on CPU. Build deps: `gcc/g++/make/cmake` + `librknnrt.so` on the board.
 
-> On-NPU numeric validation via `test-backend-ops -b RKNPU -o MUL_MAT` is running (build in progress) — result in the next update.
+## Milestone 4 (2026-06-12): MUL_MAT runs on the NPU inside ggml, correctly ✅
+
+`experimental/ggml-rknpu/test_rknpu_mulmat.cpp` builds a ggml graph with one `MUL_MAT` (fp16 weight `[K=32,N=16]` × f32 activation `[K=32,M=4]`), allocates host tensors, and runs it via `ggml_backend_graph_compute(rknpu_backend, gf)`:
+```
+rknpu supports this MUL_MAT? 1
+graph_compute status = 0
+c[0..4] = 32.0 32.0 32.0 32.0   (expect 32)
+NPU MUL_MAT in ggml: CORRECT
+```
+So the backend is validated **end-to-end through ggml's own framework**: `supports_op` claims it → the graph executes on the RKNPU backend → the op is offloaded to the NPU via `rknn_matmul_api` → result is numerically correct. **`ggml_backend_rknpu` is a working v0.**
+
+Note on `test-backend-ops -b RKNPU -o MUL_MAT`: it reports `Backend RKNPU: OK` but every one of its generated cases printed `not supported [RKNPU]` and ran on CPU — they're all batched (`bs=[8,3]`) GEMV / f32×f32, none matching the v0 `supports_op` (fp16 weight × f32, 2D, aligned). That's correct gating (no wrong results, no crashes), not NPU execution — hence the targeted test above. Broadening `supports_op` (batching, GEMV, padding, quant) is the next work.
+
+**Build speed:** `GGML_CCACHE=ON` (default) + `ccache` installed → incremental rebuilds of the backend are cached/fast.
 
 ## Next steps (worklist)
 
