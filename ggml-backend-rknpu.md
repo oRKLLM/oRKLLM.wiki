@@ -40,12 +40,33 @@ So from our own code we can: talk to the driver, allocate IOMMU-mapped DMA buffe
 
 Notes: `MEM_CREATE` flags used = `NON_CONTIGUOUS|CACHEABLE|IOMMU|ZEROING|KERNEL_MAPPING`. `dma_addr` is the device IOVA to feed into regcmd/task buffers. `total_sram=0` ⇒ this board exposes no on-chip SRAM scratch (everything via DDR+IOMMU).
 
+## Milestone 2 (2026-06-12): NPU matmul validated via `rknn_matmul_api` ✅
+
+`experimental/ggml-rknpu/rknpu_matmul_test.c` runs a real FP16 matmul on the NPU through Rockchip's `rknn_matmul_api` (closed `librknnrt.so`, fetched from rknn-toolkit2). A=`[4×32]`=1.0, B=`[32×16]`=1.0 → C should be all `K=32`:
+
+```
+created. io sizes A=256 B=1024 C=256
+C[0..4] = 32.0 32.0 32.0 32.0   (expect 32)
+NPU matmul result: CORRECT
+```
+
+So from our own code the NPU now computes a numerically-correct matmul. Notes:
+- `type = RKNN_FLOAT16_MM_FLOAT16_TO_FLOAT32`; `B_layout=0` (normal `[K,N]`, lib relayouts internally); RK3588 alignment: `K%32`, `N%16` for fp16.
+- `io.{A,B,C}.size` report the per-tensor byte sizes to `rknn_create_mem`; `rknn_tensor_mem.virt_addr` is the CPU mapping.
+- Relevant LLM dtype modes exist in the API: `RKNN_FLOAT16_MM_INT4_TO_FLOAT32` (7) and `…_TO_BFLOAT16` (12) — the weight-only-quant case, the next thing to validate.
+
+**Where this leaves the backend:** both foundations are proven on hardware — the **memory layer** (Milestone 1, raw DRM) and the **compute layer** (Milestone 2, matmul). A `ggml_backend_rknpu` can now wrap `rknn_matmul_api` for its `GGML_OP_MUL_MAT` (route 1: fast to working, closed-lib dep). The raw-DRM regcmd route (route 2) reuses the Milestone-1 memory layer + the `RKNPU_SUBMIT` path but still needs the undocumented regcmd opcodes.
+
+> **Toolchain note:** building these probes required `gcc` + `libc6-dev` + `linux-libc-dev` on the board, and the matmul test needs `librknnrt.so` + `rknn_api.h`/`rknn_matmul_api.h` from [airockchip/rknn-toolkit2](https://github.com/airockchip/rknn-toolkit2) (`rknpu2/runtime/Linux/librknn_api/`). The repo commits only the test sources, not the closed lib.
+
 ## Next steps (worklist)
 
-1. **`RKNPU_SUBMIT` smoke test** — build a trivial `rknpu_task` + a minimal regcmd buffer and submit it, to confirm the job path + completion/fence works end-to-end (even a no-op/identity task). Needs a couple of `RKNPU_OFFSET_PC_*` values — from the BSP `rknpu_job.c` / mtx512's RE.
-2. **ggml backend skeleton** — implement `ggml_backend_i` + `ggml_backend_buffer_type_i` wrapping the validated MEM_* ioctls; register a `ggml_backend_rknpu` device.
-3. **First real op: INT8 matmul** — via the conv mapping (`Mx1xK` × `1x1xNxK`). Decide route: drive `rknn_matmul_api` first (faster to a working GEMM, validates numerics) vs. raw regcmd (no closed-lib dep, but undocumented). Start with `rknn_matmul_api` for numeric ground-truth, then attempt regcmd.
-4. **Weight relayout** to native `NC1HWC2` (the `rknn_B_normal_layout_to_native_layout` transform; inner pack C2=16 INT8 / 8 FP16).
+- [x] **Memory layer** validated on hardware (Milestone 1, raw DRM `MEM_*`).
+- [x] **Matmul compute** validated on hardware (Milestone 2, FP16 via `rknn_matmul_api`).
+- [ ] **ggml backend skeleton** — implement `ggml_backend_i` + `ggml_backend_buffer_type_i` (buffers via the Milestone-1 ioctls *or* `rknn_create_mem`) and `GGML_OP_MUL_MAT` via `rknn_matmul_api` (Milestone 2). Register a `ggml_backend_rknpu` device. Needs a ggml/llama.cpp checkout to compile against.
+- [ ] **FP16×INT4 weight-quant matmul** (`RKNN_FLOAT16_MM_INT4_TO_FLOAT32`) + the native weight relayout (`rknn_B_normal_layout_to_native_layout`, inner pack C2=16 INT8 / 8 FP16, N→64B align for INT4) — the LLM-relevant path.
+- [ ] **Benchmark GEMV (batch-1 decode) vs GEMM (prefill)** on-NPU vs CPU — this is the practicality question marty1885 hit; decides whether the backend helps decode, prefill-only, or neither.
+- [ ] **(route 2, no closed lib)** `RKNPU_SUBMIT` smoke test → emit matmul regcmd ourselves (needs the undocumented opcode table + `RKNPU_OFFSET_PC_*`; reuses the Milestone-1 memory layer).
 
 ## Sources
 
