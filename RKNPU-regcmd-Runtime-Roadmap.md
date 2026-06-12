@@ -151,6 +151,22 @@ What is actually true:
 - **Single-op full-K for M≤R.** The NPU iterates K internally in one op. **Decode (M=1) does ANY K in ONE submit** (`0x1010=0x20`, `0x1040=0xb1`) — validated K=2048/4096/8192 × N up to 512, all correct, baked into `rknpu_sched.c`. This is the practically important single-pass: token generation issues one submit per matmul regardless of K depth.
 - **General-M large-K single-op** is gated by a **nonlinear CBUF scheduler heuristic** (rows/tile R per K: 1024→48, 2048→32, 4096→24, 8192→9) — not cleanly formularizable from a few captures. The K-split hybrid sidesteps it entirely and is already correct + fast (sub-ms submits), so this remains the production path for prefill; the single-op path is a future submit-count optimization.
 
+### Operational polish — COMPLETE ✅ (2026-06-12)
+
+The open NPU matmul **primitive set is complete and production-shaped** — both precisions, both regimes:
+
+| | fp16 | int8 / w8a8 |
+|---|---|---|
+| **Prefill / arbitrary M,K,N** | `rknpu_hybrid.c` | `rknpu_hybrid_i8.c` |
+| **Decode (M=1) / small M (M<R)** | `rknpu_sched.c` | `rknpu_sched_i8.c` |
+
+- **int8 decode single-submit** — int8 M=1 uses the *same* scheduler regs as fp16 (`0x1010=0x20`, `0x1040=0xb1`); any power-of-2 K in ONE submit. Validated M=1 K=2048/4096/8192 × N≤512 + small-batch M<R. int8 is ~2× faster than fp16 (half the weight bandwidth: 8192×512 = 444ms vs 814ms). Non-power-of-2 K (11008/14336) route to the K-split hybrid.
+- **Path selection rule** (for the M5 backend): `M==1 && K is power-of-2` → single-submit full-K; otherwise → K-split hybrid (pooled, arbitrary K, both precisions).
+
+**Deliberately not pursued — general-M large-K single-op via M-tile PC-chaining.** A bandwidth analysis settles it: chaining `ceil(M/R)` full-K M-tiles re-reads the *entire weight matrix per M-tile* (~22× for M=512,K=4096), whereas the K-split hybrid reads weights ~per-K-slice (2×). Matmul is weight-bandwidth-bound, so M-tile chaining would be **slower** despite fewer submits. The K-split hybrid stays the prefill path. (Also, the general-M large-K `0x1010`/`0x1040` follow a nonlinear CBUF heuristic — R: 1024→48, 2048→32, 4096→24, 6144→16, 8192→9; base 0x1040: 0x84,0x48,0x2a,0x39,0x48,0x66,0x84 — with no clean closed form, reinforcing that it is not worth chasing.)
+
+**Bottom line:** Phases 1–3 + perf + polish are done. The matmul layer is correct, fast, pooled, arbitrary-shape, both precisions, with optimal decode. Everything remaining is the transformer runtime (M4–M6).
+
 ## Phase 4 — Transformer ops beyond matmul
 - **M4.1 — non-matmul ops:** RoPE, attention/softmax, RMSNorm, SwiGLU. Simplest first
   pass: **matmul on NPU, everything else on CPU** (ggml hybrid graph).
