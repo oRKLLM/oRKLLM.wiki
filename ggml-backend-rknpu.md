@@ -163,6 +163,25 @@ Backend-level benchmark (`experimental/ggml-rknpu/cache_bench.cpp`), `q4_0 [2048
 
 **Conclusion:** the correct weight cache is necessary but not sufficient. The remaining work to realize the prefill win is a **persistent rknn ctx + device weight-mem cache** keyed by `(weight, M, Kp, Np)` — upload the weight to NPU memory once, reuse the ctx across calls. With that, prefill should approach the ~8 ms ceiling and beat the CPU; decode stays on the CPU regardless. This is the concrete next step.
 
+## Milestone 10 (2026-06-12): persistent ctx+weight cache — prefill beats CPU 6× ✅
+
+Implemented the device-side persistence: the `rknn_matmul_ctx` + A/B/C device mems + the **uploaded weight `B`** are cached on the weight's `tensor->extra`, per `(M,Kp,Np)`. `rknn_matmul_create`, the dequant, and the 8 MB weight upload now happen **once per weight**; each call only refills `A` (activations) → `run` → copies `C`.
+
+**The NPU can't hold a ctx+weight-mem for every weight** — it exhausts after ~150 persistent ctxs (`rknn_matmul_run failed`). So a global **LRU cap (32)** evicts + destroys the oldest. With that, `test-backend-ops` passes (**3/3 backends: CPU, RKNPU, Vulkan**).
+
+Steady-state per-call, `q4_0 [2048×2048]`:
+
+| | per-call (M9) | **persistent (M10)** | CPU |
+|---|---|---|---|
+| prefill GEMM (M=256) | 48.6 ms | **9.3 ms** | 57.3 ms |
+| decode GEMV (M=1) | 38.8 ms | **0.87 ms** | 0.50 ms |
+
+- **Prefill on the NPU now beats the CPU ~6×** (9.3 vs 57 ms) — the prefill win is realized, hitting the standalone ceiling.
+- **Decode** dropped to the ~1 ms ceiling but **still loses** to the CPU's 0.5 ms — decode stays on the CPU, as predicted.
+- First call per weight is still ~160 ms (one-time dequant + upload), amortized over reuse.
+
+**Scaling caveat (important):** a real model has *more* matmul weights than the cap (and the NPU can't hold them all as persistent ctxs). So **full-model decode would thrash** the cache (evict+rebuild every token) — persistent reuse only pays off when a small set of weights is hot (prefill of a layer, repeated shapes, benchmarks). The scalable design would be a **single shared ctx with weight-swap** (or the NPU full-model offload that `librkllmrt` already does). This is the structural reason the practical role is **prefill offload**, not full-model NPU execution.
+
 ## Next steps (worklist)
 
 - [x] **Memory layer** validated on hardware (Milestone 1, raw DRM `MEM_*`).
