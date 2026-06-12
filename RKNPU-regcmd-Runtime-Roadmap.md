@@ -56,8 +56,8 @@ makes, then learn the format by perturbation.
 - **Decision gate:** if the ISA proves too opaque to generalize, fall back to
   *replaying captured regcmds for fixed shapes* (limited but real), or stop here.
 
-## Phase 2 — Replay & synthesize a single matmul
-- **M2.1 — verbatim replay.** Re-issue a captured regcmd via our own `RKNPU_SUBMIT`
+## Phase 2 — Replay & synthesize a single matmul  🔬 (M2.1 ✅)
+- **M2.1 — verbatim replay.** ✅ Re-issue a captured regcmd via our own `RKNPU_SUBMIT`
   (our `MEM_CREATE` buffers, patched addresses) → reproduce the result **without
   librknnrt**. *Verify:* matches the oracle bit-for-bit.
 - **M2.2 — parameterized fp16 GEMM.** Generate the regcmd from scratch for arbitrary
@@ -198,3 +198,18 @@ The remaining ~90 entries are shape-invariant constants (block config, opcodes, 
 **Verdict:** the regcmd ISA is decoded well enough to *synthesize* a matmul for arbitrary (M,K,N): emit the ~90 constants verbatim + compute the ~18 dimension fields + patch 3 addresses. Phase 1 complete.
 
 **Next — M2.1:** verbatim replay — allocate our own buffers, write the captured regcmd with the 3 addresses patched, `RKNPU_SUBMIT` directly (no librknnrt), read C, expect `==K`.
+
+### M2.1 — verbatim replay ✅ (2026-06-12) — **the NPU runs on our own submit, no librknnrt**
+`rknpu_replay.c` drives a raw `RKNPU_SUBMIT` with the captured regcmd and produces the correct result (`[4×32]·[32×16]` all-ones → **C = 32.0**, fp32). librknnrt is not involved.
+
+Three things had to be right (each cost a debugging round; documented so nobody repeats them):
+
+1. **Device node — the decisive fix.** The job only executes via the **primary (card) node `/dev/dri/card1`**. On the **render node `/dev/dri/renderD129`** the kernel accepts every buffer and the submit, then the job runs **0 tasks and times out** (`task counter: 0x0`, soft reset). librknnrt uses the render node successfully *with its own full setup*, but for a from-scratch submit the card node is what works.
+2. **regcmd is 112 entries (224 words), not 108.** Beyond the `regcfg_amount=108` register-writes there are **4 trailing PC-control entries** (blocks `0x0101/0x0041/0x0081`) — the `RKNPU_PC_DATA_EXTRA_AMOUNT=4` that drives the PC sequencer. Replaying only the 108 counted entries → PC never starts → 0 tasks. Capturing the full 224 words fixed it.
+3. **`task_number=1` with a single `subcore_task[0]`** for a one-task matmul (not librknnrt's `task_number=3` + three subcores, which expects 3 completions that a single regcmd never signals).
+
+Not required (verified revertible): non-cacheable buffers, `RKNPU_ACT_RESET`, PRIME/dmabuf export. **Cacheable buffers + explicit `MEM_SYNC` (librknnrt-style) work fine** on the card node.
+
+**Cross-check:** independently confirmed by building & running [mtx512/rk3588-npu](https://github.com/mtx512/rk3588-npu) on this board — its *synthesized*-regcmd matmul also returns `RKNPU_SUBMIT 0` with correct output. That project already does M2.2 (parameterized regcmd synthesis) and even runs llama2.c, so Phase 2–3 can build on it (with attribution) rather than re-deriving from scratch.
+
+**Next — M2.2:** parameterize the regcmd (emit the ~90 shape-invariant constants + compute the M/K/N fields from the M1.3 dictionary + patch addresses) and validate against CPU across a shape sweep — or adopt mtx512's `npu_matmul.c` synthesis as the foundation.
