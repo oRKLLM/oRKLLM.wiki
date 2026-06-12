@@ -263,6 +263,31 @@ A from-scratch `ggml_backend_rknpu` is **real, correct, and works** (Milestones 
 
 **Lesson (for the wiki): benchmark the real workload.** Burst → sustained → single-matmul → full-model each flipped the conclusion; only the real-model `llama-bench` is ground truth.
 
+## Milestone 14 (2026-06-12): can we *replace* the closed runtime? — head-to-head ✅
+
+The per-op backend is a dead end, and the closed `librkllmrt` does full-model NPU offload. So the real question: is the closed runtime even worth keeping? Apples-to-apples, **same model (Qwen3-1.7B), same board**:
+
+| | `librkllmrt` (w8a8, NPU) | **open llama.cpp (q4_0, CPU)** |
+|---|---|---|
+| **decode** | 5.5 tok/s | **17.1 tok/s — 3.1× faster** |
+| **prefill** | 97 tok/s | 91.5 tok/s — comparable |
+
+**Open llama.cpp on the CPU is ~3× faster at decode and ties prefill** — i.e. the closed NPU runtime offers *no advantage* here, and is actually slower. Why:
+1. **Decode is bandwidth-bound** (read the whole model per token from shared LPDDR). The NPU shares that DRAM → no benefit; whoever moves fewer bytes with least overhead wins.
+2. **Quant: librkllmrt is locked to `w8a8` (8-bit); llama.cpp uses `q4_0` (4-bit)** → half the bytes/token → ~2× decode. llama.cpp can also go q3/q2 for more; librkllmrt can't go below w4a16.
+3. The NPU's only real strength (large-M GEMM) helps *prefill*, which is a tie at this scale and a minor part of interactive use.
+
+### Verdict: replacing the closed runtime is viable — and likely a *win*
+Building oRKLLM's serving on **open llama.cpp (CPU, optionally +Vulkan for some ops)** instead of `librkllmrt`:
+- **Faster decode** (3× here via q4), comparable prefill.
+- **Quant flexibility** (q4/q3/q2/q8 vs fixed w8a8/w4a16).
+- **The whole open ecosystem**: EAGLE-3 speculative decoding, every model architecture, grammars/JSON, LoRA, active upstream development — none of which the frozen closed fork offers.
+- No closed `librkllmrt` dependency, no per-version reverse-engineering.
+
+Caveats to confirm before committing: (a) test more sizes (a 4B `w4a16` rkllm would narrow the quant gap — match quant for a fair fight); (b) librkllmrt's NPU prefill may pull ahead on long prompts (compute-bound) — measure TTFT on real prompts; (c) the Mali GPU path stays unused (slowest, per Milestones 11–13).
+
+**Bottom line:** the entire NPU thread converges here — for LLM *serving* on RK3588, the NPU (closed runtime or a custom backend) is not the win it appears; **open llama.cpp on the CPU is the stronger, more flexible, fully-open path**, and on this evidence it's faster too. The NPU's niche is narrow (prefill of long prompts), and even there it's contestable.
+
 ## Next steps (worklist)
 
 - [x] **Memory layer** validated on hardware (Milestone 1, raw DRM `MEM_*`).
