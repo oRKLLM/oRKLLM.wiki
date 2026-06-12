@@ -32,6 +32,25 @@ Evidence (string scan of `librkllmrt-aarch64-v1.2.3.so`, 7.5 MB):
 - The `GET_LOGITS` verify path segfaults with `keep_history` (ggml attention-mask assert) — a separate runtime blocker, see the [debugging session](Eagle3-Debugging-Session-2026-06-11).
 - Per-version fragility: any of this is tied to build `77daf2e2`/1.2.3 and would need redoing per runtime release.
 
+## Located addresses (build 77daf2e2 / v1.2.3, file offset == vaddr)
+
+From a deterministic ARM64 ADRP+ADD reference scan (r2's batch xref analysis couldn't resolve these; a ~40-line Python scanner did — decode every `adrp` + following `add #imm` and match the composed target):
+
+| Address | What | How found |
+|---|---|---|
+| `0x2937d4` | **`ggml_abort`** — the single assert/abort handler every `GGML_ASSERT` calls | 738 sites do `adrp/add x3=<expr>; adrp/add x2=<"GGML_ASSERT(%s) failed" @0x5c76a8>; adrp/add x0=<file>; mov w1=<line>; bl 0x2937d4` |
+| `0x1cae6c` | **`llama_output_reserve`** assert site (`(n_outputs_prev+n_outputs_new)*n_embd <= lctx.embd_size`) — hidden-state/logits output-buffer sizing | xref to assert string `0x5db218` |
+| `0x1ba7c0`, `0x1bab04` | decode output-copy (`corrupt output buffer (n_outputs=%d)` @ `0x5d9a90`) — moves graph results into the output buffer | xref to `0x5d9a90` |
+
+Anchor strings: `0x5c76a8` `GGML_ASSERT(%s) failed`; `0x5db218` the embd_size assert; `0x5d9a90` corrupt-output.
+
+### Patch verdict (2026-06-12, attempted)
+
+- **Multi-layer hidden export — NOT a constant flip.** The 3 aux layers are never written to the output buffer, so there's nothing in `llama_output_reserve`/the copy to redirect. They'd have to be **added as graph outputs in `llama_build_graph`** (code insertion → detour/code-cave) + the buffer resized + copied. Deep surgery into stripped optimized ARM64; multi-week, version-fragile, and high-risk for the shared runtime. Not done.
+- **Verify-crash assert — the only single-site lever is global and unsafe.** All asserts funnel through `ggml_abort` @ `0x2937d4`; NOP-ing it to `ret` (`0xd65f03c0`) would bypass *every* `GGML_ASSERT` during normal inference too (clean aborts → silent corruption), and wouldn't fix the underlying `mask->ne[0]==a->ne[0]` dimension mismatch. Bypassing a single specific site needs locating that assert's conditional branch (one of 738) and is still risky. Not applied to the live runtime.
+
+**Conclusion:** binary-patching `librkllmrt.so` to make Eagle-3 accelerate is a genuine multi-week RE project (interactive Ghidra + hardware debugger + matched llama.cpp base revision), not an in-session task. The lower-risk route to a *working* Eagle-3 remains **training a single-last-layer draft head** that fits RKLLM's native 1-layer `GET_LAST_HIDDEN_LAYER` output — no runtime modification.
+
 ## Practical recommendation
 
 Don't start with core dumps. Start with: (1) identify the **llama.cpp base revision** the build tracks (diff behaviour/strings against tagged llama.cpp releases near 2025-11), (2) locate the **ggml NPU-backend compute** function (it reads/writes the residual tensors), (3) prototype a hook (LD_PRELOAD on a ggml-backend symbol if one is dynamically resolved, else a trampoline) that copies the residual at chosen layer indices. This is a multi-week effort and version-fragile; weigh it against **training a single-last-layer draft head** (works within RKLLM's native 1-layer output — see the debugging page's options) which needs no runtime changes.
