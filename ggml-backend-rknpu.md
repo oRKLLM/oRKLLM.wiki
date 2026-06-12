@@ -59,6 +59,23 @@ So from our own code the NPU now computes a numerically-correct matmul. Notes:
 
 > **Toolchain note:** building these probes required `gcc` + `libc6-dev` + `linux-libc-dev` on the board, and the matmul test needs `librknnrt.so` + `rknn_api.h`/`rknn_matmul_api.h` from [airockchip/rknn-toolkit2](https://github.com/airockchip/rknn-toolkit2) (`rknpu2/runtime/Linux/librknn_api/`). The repo commits only the test sources, not the closed lib.
 
+## Milestone 3 (2026-06-12): the backend is written and compiles into ggml ✅
+
+`experimental/ggml-rknpu/ggml-rknpu.cpp` — the actual `ggml_backend_rknpu`, a BLAS-style CPU-assist backend: host (CPU) buffers, claims only `GGML_OP_MUL_MAT`, offloads it to the NPU via `rknn_matmul_api`. Implements the full ggml backend interface (backend/device/reg vtables, `supports_op`, `graph_compute`) + header + `CMakeLists.txt`, wired into ggml's build (`GGML_RKNPU` option, `ggml_add_backend(RKNPU)`, registration in `ggml-backend-reg.cpp`). `INTEGRATION.md` has the drop-in steps for any llama.cpp checkout.
+
+Built against current llama.cpp on the board:
+```
+-- Including RKNPU backend
+[ 6%] Building CXX object ggml/src/ggml-rknpu/.../ggml-rknpu.cpp.o
+[ 8%] Linking CXX shared library bin/libggml-rknpu.so
+[ 8%] Built target ggml-rknpu
+```
+Clean compile + link, no errors. The backend is a real, registered ggml device.
+
+**MUL_MAT mapping** (v0): ggml `dst = src1 · src0ᵀ` → rknn `C[M,N] = A[M,K] · B[K,N]` with `A=src1` (M=ne11, K=ne10), `B=src0ᵀ` (K,N), `C→dst`. `supports_op` claims `MUL_MAT` only for FP16 weights × F32 activations, 2D, contiguous, `K%32==0 && N%16==0` (RK3588 fp16 alignment); the scheduler keeps everything else on CPU. Build deps: `gcc/g++/make/cmake` + `librknnrt.so` on the board.
+
+> On-NPU numeric validation via `test-backend-ops -b RKNPU -o MUL_MAT` is running (build in progress) — result in the next update.
+
 ## Next steps (worklist)
 
 - [x] **Memory layer** validated on hardware (Milestone 1, raw DRM `MEM_*`).
