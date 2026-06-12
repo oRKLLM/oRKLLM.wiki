@@ -103,8 +103,10 @@ From-scratch int8 (`RKNN_INT8_MM_INT8_TO_INT32`) matmul synthesis validated vs C
 - **M4.3 — numerics:** match quant + RoPE; *verify:* perplexity vs CPU within tolerance.
 
 
-### M3.2 — prefill GEMM (large M) 🔬 (2026-06-12)
-Large-M (M>~8) currently diverges. Verified for M=128: the **regcmd byte-matches** librknnrt (no M-tile registers), and with uniform per-row probes the **feature is flat `[M][K]`** (rows in order) and the **output C is flat `[M][N]`** (row m = K·m). Yet random-data M=128 gives C[0] correct, rest wrong — the same "uniform-matches, random-diverges" signature that the nested K×N case had, i.e. a subtle M-blocking layout the constant-row probe can't expose. Resolution is the same proven method (full byte-compare synth-vs-librknnrt buffers with identical random data → localize → decode), not yet done. Decode GEMV (M=1, M3.3) and small-M prefill already work, so this is the large-batch prefill edge.
+### M3.2 — prefill GEMM (large M) 🔬 (2026-06-12, refined)
+Works across a **wide range** — pure large-M (512×32×16 ✓), large-M + moderate K/N (128×128×64 ✓), large-K/N at modest M (32×512×128 ✓), GEMV (M=1 ✓). The **raw NPU output C buffer byte-matches librknnrt** (verified at 128×32×16), and feature/weights/regcmd all match — so the matmul is correct over this range. It diverges only when **M>32 AND K≥256 together** (e.g. 128×256×256, 128×512×512) — a feature M×K co-blocking interaction (the feature, flat `[M][K]` at smaller sizes, needs M×K tiling past that threshold). This is the last GEMM edge; same byte-compare→decode method applies.
+
+[superseded] Earlier note (large-M>8 diverges) was wrong: it conflated pure large-M (which works) with the large-M+large-K shapes. Verified for M=128: the **regcmd byte-matches** librknnrt (no M-tile registers), and with uniform per-row probes the **feature is flat `[M][K]`** (rows in order) and the **output C is flat `[M][N]`** (row m = K·m). Yet random-data M=128 gives C[0] correct, rest wrong — the same "uniform-matches, random-diverges" signature that the nested K×N case had, i.e. a subtle M-blocking layout the constant-row probe can't expose. Resolution is the same proven method (full byte-compare synth-vs-librknnrt buffers with identical random data → localize → decode), not yet done. Decode GEMV (M=1, M3.3) and small-M prefill already work, so this is the large-batch prefill edge.
 
 ## Phase 5 — Integrate into the ggml / llama.cpp fork
 - **M5.1 — resident-regcmd GEMM in the ggml-rknpu backend**, replacing the
