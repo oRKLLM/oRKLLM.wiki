@@ -60,7 +60,7 @@ makes, then learn the format by perturbation.
 - **M2.1 — verbatim replay.** ✅ Re-issue a captured regcmd via our own `RKNPU_SUBMIT`
   (our `MEM_CREATE` buffers, patched addresses) → reproduce the result **without
   librknnrt**. *Verify:* matches the oracle bit-for-bit.
-- **M2.2 — parameterized fp16 GEMM.** Generate the regcmd from scratch for arbitrary
+- **M2.2 — parameterized fp16 GEMM.** 🔬 Generate the regcmd from scratch for arbitrary
   (M,K,N). *Verify:* matches CPU across a shape sweep. **← make-or-break milestone.**
 - **M2.3 — int8 / w8a8 GEMM.** The quant format librkllmrt uses (per-channel scales).
   *Verify:* matches a quantized CPU reference within tolerance.
@@ -213,3 +213,18 @@ Not required (verified revertible): non-cacheable buffers, `RKNPU_ACT_RESET`, PR
 **Cross-check:** independently confirmed by building & running [mtx512/rk3588-npu](https://github.com/mtx512/rk3588-npu) on this board — its *synthesized*-regcmd matmul also returns `RKNPU_SUBMIT 0` with correct output. That project already does M2.2 (parameterized regcmd synthesis) and even runs llama2.c, so Phase 2–3 can build on it (with attribution) rather than re-deriving from scratch.
 
 **Next — M2.2:** parameterize the regcmd (emit the ~90 shape-invariant constants + compute the M/K/N fields from the M1.3 dictionary + patch addresses) and validate against CPU across a shape sweep — or adopt mtx512's `npu_matmul.c` synthesis as the foundation.
+
+### M2.2 — synthesize a matmul from scratch 🔬 (single-tile ✅; nested tiling in progress) (2026-06-12)
+`rknpu_synth.c` builds the regcmd from the template + M1.3 closed-form dim fields and validates the NPU result against a CPU reference with **real (distinct) data** (small ints, exact in fp16). **Correct (0 mismatches)** for: `4×32×16, 8×32×16, 4×32×32, 8×32×48, 4×64×16, 4×96×16`.
+
+Two register/template corrections (all-ones had masked them):
+- **reg `0x1030` = `K*N*2`** (weights byte-size), not `K*32` — it depends on K *and* N (the K-only M1.3 sweep couldn't tell).
+- The rest of the M1.3 closed forms held.
+
+**Operand memory layout** (the real find — derived by encoding indices in the data and dumping the buffers librknnrt's regcmd actually reads):
+- **Feature A: flat row-major `[M][K]`** — K contiguous, *not* tiled.
+- **Weights B: `[Ktile][N][32]`, tile-major** — K split into 32-channel tiles; within a tile the weights are transposed to output-channel-major (`buf[t*N*32 + n*32 + kk] = B[t*32+kk][n]`). This reduces to the simple transpose at K=32.
+
+**Remaining edge:** when **K>32 AND N>16 simultaneously**, results diverge (C[0] is right, the rest mis-placed) → the weights need *nested* K×N tiling (N also tiles by 16) and the output needs de-tiling. Single-tile-in-either-dimension is solved; the nested case is the next step. Then M2.3 (int8/w8a8) and Phase 3 (resident weights).
+
+**Tooling:** `rknpu_synth.c` (synth+validate), `layout_probe*.c` (operand-layout derivation via librknnrt + dump shim).
