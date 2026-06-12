@@ -97,6 +97,25 @@ Located the graph-builder layer loops via xrefs to the `"l_out"` graph-node name
 3. Addon side: stop the 3×-replication, consume the real 3-layer concat.
 Each step needs on-board iteration. This is a genuine multi-week effort with proper tooling (Ghidra + a hardware debugger on a dev board) — the injection point is found, but the cross-function code insertion + NPU-sync behaviour are the substantial, risky remainder.
 
+## NPU-controller boundary, and "can we marry it to a newer llama.cpp?" (2026-06-12)
+
+Mapped how `librkllmrt.so` drives the NPU, to assess reusing Rockchip's NPU offload with an upstream llama.cpp (which has native EAGLE-3 / hidden-state support).
+
+**The NPU is NOT a registered ggml-backend.** The ggml-backend registry in the binary only references the **CPU** backend (`ggml_backend_cpu_buffer_type_alloc_buffer`, `ggml_backend_reg_init_backend_from_str`, `ggml_backend_registry_count`). There is no `ggml_backend_rknpu` registration. So the NPU matmul is **not** a clean, swappable backend behind the `ggml_backend_i` vtable — it's hooked directly into ggml's compute.
+
+**The NPU controller is a low-level regcmd/task-submission layer** (raw driver programming, not the high-level RKNN API):
+- opens `/dev/rknpu` directly (`failed to open … need to insmod rknpu driver!`, `failed to check rknpu hardware version`)
+- builds **register command buffers** (`failed to read regcmd: must read size…`)
+- submits an NPU task queue: `failed to submit, op id: %d, op name: %s, flags, task start, task number, run task counter, int status` — i.e. it programs NPU tasks and polls completion/interrupt status
+- profiles ops as `/%04d-npu_matmul-`
+- also links an OpenCL path (`clCreateCommandQueue`/`clReleaseCommandQueue` — likely a Mali/GPU fallback for some ops) and uses DRM (`/dev/dri`, `DRM_IOCTL_VERSION`)
+
+**Feasibility verdict (marry NPU controller → newer llama.cpp):** *impractical as an extraction; viable only as a from-scratch backend.*
+- Extracting Rockchip's offload from the stripped monolith and linking it to a new llama.cpp won't work: it's not a self-contained ggml-backend (no clean ABI boundary), it's fused into their **specific ggml fork**, and it's coupled to the `.rkllm` weight format (NPU-quantized weights, "banks"). A newer llama.cpp has a different ggml ABI → incompatible.
+- The *sound* version of the idea is writing a **fresh `ggml_backend_rknpu`** (the proper registrable kind) that targets the `/dev/rknpu` **regcmd/task-submission** interface, then using it with current llama.cpp (inheriting EAGLE-3, multi-layer hidden output, speculative decoding for free). But the regcmd/task protocol is **undocumented**, and the NPU matmul kernels + weight-bank/quantization layout are the proprietary hard part. That's a **multi-month** RE + kernel-authoring project — strictly bigger than the in-place patch, but the only *sustainable* architecture (you'd stop fighting a frozen llama.cpp fork).
+
+Implication for the multi-layer goal: because the NPU computes matmuls via regcmd submission and writes results back into ggml tensors, intermediate-layer residuals *are* produced — but whether marking them as graph outputs forces a host sync depends on this custom offload, and must be tested on-board (it's not the standard ggml-backend sync path).
+
 ## Practical recommendation
 
 Don't start with core dumps. Start with: (1) identify the **llama.cpp base revision** the build tracks (diff behaviour/strings against tagged llama.cpp releases near 2025-11), (2) locate the **ggml NPU-backend compute** function (it reads/writes the residual tensors), (3) prototype a hook (LD_PRELOAD on a ggml-backend symbol if one is dynamically resolved, else a trampoline) that copies the residual at chosen layer indices. This is a multi-week effort and version-fragile; weigh it against **training a single-last-layer draft head** (works within RKLLM's native 1-layer output — see the debugging page's options) which needs no runtime changes.
