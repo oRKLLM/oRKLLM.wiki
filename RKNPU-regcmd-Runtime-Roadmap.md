@@ -102,6 +102,11 @@ The "multi-M-tile NPU-state wall" was two ordinary bugs (found via the CBUF/fres
 2. **unique LIVE buffer per tile** — reusing one feature buffer (or destroy+recreate, which reuses freed IOVAs) leaves the NPU reading a **stale CBUF**; giving each tile a fresh, still-allocated feature+output buffer fixes it.
 Software M-tiling (chunk = `16384/K` rows, fresh A/C per tile over resident weights, warm-up submit) → **arbitrary M/K/N correct**, validated vs CPU incl. **256×4096×512** (K=4096, 64 tiles), 512×512×512, 256×1024×1024 — 0 mismatches. **Phase 3 complete.** (Perf note: per-tile buffer alloc + separate submits is slow; a real runtime should use a buffer pool or multi-task-per-submit — correctness first.)
 
+
+### Caveats addressed (2026-06-12)
+- **int8 arbitrary-M ✅** — software M-tiling ported to int8; cap = **32768/K** (2× fp16; int8 packs 2× rows in CBUF — verified K=512→64, K=256→128). Validated vs CPU incl 256×4096×512, 512×512×512. Both precisions now do arbitrary M/K/N.
+- **M-tiling perf 🔬** — attempted **multi-task-per-submit** (N tiles as N `rknpu_task` in one `SUBMIT`, `rknpu_mt.c`) to collapse N submits→1. **Times out, task counter 0** — even task 0 doesn't run. Tried `task_counter` 0/N and completion-interrupt on the last task only; no change. The NPU does **not** auto-sequence a regcmd task-list; **task-chaining must be encoded in the regcmd PC-control entries** (blocks `0x0101/0x0041/0x0081`, "continue vs stop") — the part mtx512 also left unimplemented. Bounded RE for a future session. Until then the correct per-tile-submit GEMM stands (slower but right); a **buffer pool** + keeping the NPU warm are partial speedups not requiring the chaining RE.
+
 ## Phase 4 — Transformer ops beyond matmul
 - **M4.1 — non-matmul ops:** RoPE, attention/softmax, RMSNorm, SwiGLU. Simplest first
   pass: **matmul on NPU, everything else on CPU** (ggml hybrid graph).
