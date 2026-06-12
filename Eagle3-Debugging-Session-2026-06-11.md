@@ -25,7 +25,7 @@ The combination of an isolated component probe + targeted live tracing was decis
 |---|-----|--------|-----|
 | 1 | **Safetensors parser rejects `__metadata__`** | Draft head never loads → GPU never runs | Fixed in `vk_eagle.hpp` |
 | 2 | **Loop waits for a FINISH callback that never comes** | Infinite hang at step 0; NPU pegged, GPU never reached | Fixed in `eagle.js` |
-| 3 | **`fork()` without advanced serialization** | `hidden_states`/`logits` Float32Arrays mangled across worker→main IPC | Identified — not yet fixed |
+| 3 | **`fork()` without advanced serialization** | `hidden_states`/`logits` Float32Arrays mangled across worker→main IPC | Fixed in `pool.js` |
 | 4 | **Hidden-state dim mismatch** | RKLLM returns `embd=10240`, head expects `2560` → `forward()` returns empty → CPU-placeholder fallback | Identified — architectural |
 
 ### #1 — Safetensors parser rejects `__metadata__` (`unexpected field: format`)
@@ -69,7 +69,7 @@ Once the loop ran, the trace showed:
 
 `hiddenLen=0` while `embd`/`ntok` were non-zero: the scalar fields survived IPC but the `hidden_states` **Float32Array did not**. `src/pool.js` spawns workers with `fork(workerPath)` and **no `serialization: 'advanced'`**, so the default JSON IPC can't carry a typed array — it arrives as a plain object with no `.length`, and `new Float32Array(thatObject)` yields length 0.
 
-**Fix (not yet applied):** `fork(workerPath, { serialization: 'advanced' })` at both fork sites (`pool.js:310`, `:441`). v8 serialization preserves `TypedArray`s. Masked by #4, but it must be fixed for the GPU path to ever receive real hidden states.
+**Fix:** `fork(workerPath, { serialization: 'advanced' })` at both fork sites (`pool.js:310`, `:441`). v8 serialization preserves `TypedArray`s. Masked by #4, but it must be fixed for the GPU path to ever receive real hidden states. *(Applied 2026-06-11; ships once the code is released — the on-board verification above predates this fix and still hit #4 regardless.)*
 
 ### #4 — Hidden-state dimension mismatch (10240 vs 2560)
 
@@ -96,7 +96,7 @@ This is architectural, not a one-line fix. The draft head (and `run_draft`, whic
 
 ## Follow-ups
 
-- [ ] Apply #3: `fork(..., { serialization: 'advanced' })` in `pool.js`.
+- [x] Apply #3: `fork(..., { serialization: 'advanced' })` in `pool.js`. *(done 2026-06-11)*
 - [ ] Resolve #4: determine the 10240 hidden layout and the correct 2560 slice (or confirm the head is mismatched / needs retraining on last-layer features).
 - [ ] Add a minimum-acceptance guard so Eagle-3 falls back to plain generate instead of grinding on full per-token KV rollback.
 - [ ] Benchmark the real Mali draft-head forward (~2250 ms measured for k=5) against the NPU verify window before trusting the 3.73× feasibility figure.
