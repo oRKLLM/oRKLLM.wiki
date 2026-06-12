@@ -89,6 +89,30 @@ Note on `test-backend-ops -b RKNPU -o MUL_MAT`: it reports `Backend RKNPU: OK` b
 
 **Build speed:** `GGML_CCACHE=ON` (default) + `ccache` installed → incremental rebuilds of the backend are cached/fast.
 
+## Milestone 5 (2026-06-12): generalized — padding, batching, F16/F32 ✅
+
+Lifted three of the four v0 constraints (`experimental/ggml-rknpu/ggml-rknpu.cpp`):
+- **Arbitrary K/N** — zero-pad to `Kp=align(K,32)`, `Np=align(N,16)` (padding K with zeros leaves the dot-product unchanged; extra N-columns are ignored on copy-out). M is unconstrained.
+- **Batched / broadcast** — loop over `(i2,i3)` planes with ggml's broadcast (`r2=ne12/ne02`, `r3=ne13/ne03`), one NPU matmul per plane, reusing the rknn ctx.
+- **F16 *or* F32** weights and activations — converted to fp16 for the NPU.
+
+Validated with `test-backend-ops -b RKNPU -o MUL_MAT`:
+```
+total MUL_MAT cases:                      1409
+ran on NPU (compared vs CPU): 181  -> all OK
+gated to CPU (not supported): 1228
+```
+**181 cases now execute on the NPU and match the CPU reference** (was 0 in v0). The 1228 still on CPU are: quantized weights (q4_0/q8_0/…), permuted/non-contiguous (`per=[0,2,1,3]`), and some batched cases — all correctly gated. Incremental rebuild after editing the backend: **~5 s** (ccache + make).
+
+### How to go beyond v1 (the remaining steps)
+
+1. **Quantized weights (INT4/INT8) — the big LLM win, next.** Most real weights are `q4_0/q4_K/q8_0`. Two sub-routes:
+   - *Dequant→fp16* (easy, low value): `ggml_get_type_traits(type)->to_float` the block-quant weight to fp16, feed the existing fp16 path. Works for any quant, but loses the NPU's INT throughput and the memory-bandwidth win.
+   - *Native INT4/INT8* (`RKNN_FLOAT16_MM_INT4_TO_FLOAT32` / `INT8_MM_INT8`): repack ggml quant blocks → RKNN native layout (`rknn_B_normal_layout_to_native_layout`, C2 packing, N→64B for INT4) + per-group scales (`B_quant_type=2`, `group_size`). This is the real path; the byte-exact native layout is the hard, under-documented part.
+2. **Permuted / non-contiguous src** — handle `nb`-strided access (or insist the scheduler inserts a CONT) so attention's permuted matmuls qualify.
+3. **Perf: cache the rknn ctx + native-relayout'd weight per src0** (`B_layout=1`, relayout once at first use, keyed by the weight tensor). Today every call re-creates the ctx and re-transposes B on the CPU — fine for correctness, fatal for speed. **This must land before any benchmark is meaningful.**
+4. **GEMV-vs-GEMM benchmark** (after #3) — the decisive question: does batch-1 decode (`m=1`-ish GEMV) actually beat the CPU, or only prefill (large-M GEMM)? Determines whether this backend helps decode, prefill-only, or neither.
+
 ## Next steps (worklist)
 
 - [x] **Memory layer** validated on hardware (Milestone 1, raw DRM `MEM_*`).
