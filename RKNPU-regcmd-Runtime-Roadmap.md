@@ -116,6 +116,19 @@ Works across a **wide range** — pure large-M (512×32×16 ✓), large-M + mode
   *Verify:* `llama-bench` prefill ≈ librkllmrt; correct output.
 - **M5.3 — productionize:** 3-core scheduling, error handling, per-arch graphs.
 
+
+### M3.2 — M-tiling scheduler data (the large-M+large-K edge)
+The remaining GEMM edge is the NPU's **internal M-tiling scheduler** (`0x1010`, `0x1040` depend on BOTH M and K). Captured table (value = high16 of the reg word):
+
+| M \ K | 0x1010 (256/512/1024) | 0x1040 (256/512/1024) |
+|---|---|---|
+| 64  | 0410 / 0400 / 0300 | b1 / a2 / 84 |
+| 128 | 0800 / 0400 / 0300 | a2 / 84 / 48 |
+| 192 | 0800 / 0400 / 0300 | 93 / 66 / 1b |
+| 256 | 0800 / 0400 / 0300 | 84 / 48 / 1b |
+
+`0x1010` = 16·(rows-per-M-tile): K=256→128, K=512→64, K=1024→**48** rows (not a clean 1/K — there's a floor/rounding in the SRAM heuristic). `0x1040` is a packed bitfield encoding the M-tile schedule. Modeling this scheduler is the last GEMM piece — bounded RE, but genuinely the NPU's tiling logic (what `rknn_matmul` computes internally), not a single formula. **The GEMM is correct without it for the common range: any M at K≤256, large-N at small K, GEMV, and all int8/fp16 K%32/N%(16|32) shapes that fit one M-tile.**
+
 ## Phase 6 — Payoff
 - **M6.1 — multi-layer hidden states** → resolves [#462], enables **open EAGLE-3**.
 - **M6.2 — open NPU prefill engine** selectable in oRKLLM (the two-engine model:
