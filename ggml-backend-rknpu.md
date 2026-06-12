@@ -182,6 +182,23 @@ Steady-state per-call, `q4_0 [2048×2048]`:
 
 **Scaling caveat (important):** a real model has *more* matmul weights than the cap (and the NPU can't hold them all as persistent ctxs). So **full-model decode would thrash** the cache (evict+rebuild every token) — persistent reuse only pays off when a small set of weights is hot (prefill of a layer, repeated shapes, benchmarks). The scalable design would be a **single shared ctx with weight-swap** (or the NPU full-model offload that `librkllmrt` already does). This is the structural reason the practical role is **prefill offload**, not full-model NPU execution.
 
+## Milestone 11 (2026-06-12): CPU vs NPU vs Mali-GPU — the full split picture ✅
+
+All three backends registered in one ggml build (CPU + RKNPU + Vulkan/Mali). `three_way_bench.cpp`, `q4_0 [2048×2048]`, steady-state per-call (tensors resident in each backend's own buffer):
+
+| | decode GEMV (M=1) | prefill GEMM (M=256) |
+|---|---|---|
+| **CPU** | **0.48 ms** | 57.0 ms |
+| **NPU** | 0.85 ms | **8.8 ms** (6.5×) |
+| **GPU (Mali/Vulkan)** | 0.94 ms | 42.6 ms |
+
+- **Decode → CPU.** The CPU wins; the **Mali GPU is the *worst*** (0.94 ms). Decode is memory-bandwidth-bound and all three share the same LPDDR (~25 GB/s), so no unit gets more bandwidth — the GPU just adds the most overhead. No quant/cache changes this.
+- **Prefill → NPU.** The NPU wins decisively (8.8 ms, 6.5× CPU). Mali only modestly beats the CPU (42.6 vs 57).
+- **The Mali GPU has no winning role** for LLM matmul on RK3588 — slowest at decode, a distant second at prefill. Its useful niches are elsewhere (the Eagle-3 draft head, or offloading non-LLM work to free the CPU).
+
+### Can we split tensors across CPU/GPU/NPU? — answered
+Yes, at op granularity. ggml's `ggml_backend_sched` routes each op to a registered backend via `supports_op`, inserting cross-backend copies. With all three registered (as here), the optimal policy is an **`offload_op` that sends large-M (prefill) MUL_MAT to the NPU and leaves decode/GEMV on the CPU** — Mali unused for matmul. (No intra-op tensor parallelism: one op runs on one backend.)
+
 ## Next steps (worklist)
 
 - [x] **Memory layer** validated on hardware (Milestone 1, raw DRM `MEM_*`).
