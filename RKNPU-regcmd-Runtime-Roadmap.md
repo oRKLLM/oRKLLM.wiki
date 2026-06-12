@@ -131,6 +131,15 @@ Final solution (`rknpu_hybrid.c`), **two-level tiling**, no PC_DATA RE needed:
 
 **Validated vs CPU for arbitrary M/K/N (fp16), 0 mismatches**, incl. LLM-scale: 256×4096×512, **256×8192×16, 512×8192×128**. ~8× fewer submits than naive per-tile tiling (per-submit ≈32ms). **The M-tiling perf is finished — fast and correct for any shape.** (int8 uses the same structure; K-split bound is wider since int8 packs 2× rows/CBUF.) The PC_DATA single-pass path remains a documented optimization (fewer K-slices) but is no longer needed for correctness or the perf win.
 
+### int8 (w8a8) fast path — COMPLETE for arbitrary M/K/N ✅ (2026-06-12)
+`rknpu_hybrid_i8.c`. Same two-level hybrid as fp16, with the int8 scheduler registers reverse-engineered from librknnrt:
+- **rows/tile** `0x1010 = 16·min(mc+1, 65536/Kp)` — int8 packs **2×** rows per CBUF pass vs fp16 (`65536/K` vs `32768/K`).
+- **`0x1040`** = the fp16 closed form evaluated at **effective K = Kp/2** (int8 contracts 2× per CBUF pass). Verified exactly against captures: Kp=512 → base `0xb1`/slope 15 (= fp16 @256); Kp=1024 → base `0xa2`/slope 30 (= fp16 @512).
+
+K is split into ≤1024 **clean** slices (where `R=65536/K` is exact); each slice is M-tiled into 4-tile single-submit scheduler chunks; int32 partials accumulated. **Odd remainder slices** (non-power-of-2 `Kp`, e.g. `11008 % 1024 = 768`, where `R`/`0x1040` go anomalous — same effect seen at fp16 K=1536/2048) fall back to the **proven per-M-tile submit path**, which is validated for any `Kp`. Net: fast scheduler on the bulk, always-correct fallback on the tail.
+
+**Validated vs CPU, arbitrary M/K/N, 0 mismatches**, incl. LLM-scale: 512×8192×128, 512×4096×512, **256×11008, 256×14336**, 128×1280×64. **Both precisions (fp16 + int8/w8a8) now have a fast, correct, arbitrary-shape GEMM.** Phase 2–3 — the complete open NPU matmul engine — is done.
+
 ## Phase 4 — Transformer ops beyond matmul
 - **M4.1 — non-matmul ops:** RoPE, attention/softmax, RMSNorm, SwiGLU. Simplest first
   pass: **matmul on NPU, everything else on CPU** (ggml hybrid graph).
