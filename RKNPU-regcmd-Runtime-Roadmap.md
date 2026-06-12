@@ -46,7 +46,7 @@ makes, then learn the format by perturbation.
   RKNPU ioctl during `mmtest`: `MEM_CREATE` (size/handle/`dma_addr`/flags),
   `MEM_MAP`, `SUBMIT` (`regcfg_amount`, task count, `core_mask`, `task_obj_addr`).
   *Verify:* full call sequence + buffer inventory printed for the known matmul.
-- **M1.2 — regcmd dump.** Track `dma_addr ↔ mmap'd CPU pointer` (hook `MEM_MAP`/`mmap`);
+- **M1.2 — regcmd dump.** ✅ Track `dma_addr ↔ mmap'd CPU pointer` (hook `MEM_MAP`/`mmap`);
   on `SUBMIT`, dump the `regcfg_amount` words at each task's `regcmd_addr`, plus the
   input/weight/output buffer bytes. *Verify:* a complete hex dump of one real regcmd.
 - **M1.3 — register dictionary.** Sweep matmul dims (M,K,N), quant, addresses; diff
@@ -142,3 +142,28 @@ makes, then learn the format by perturbation.
 - Single core only (`core_mask=0x1`) for this tiny op — multi-core comes later (M5.3).
 
 **Next — M1.2:** hook `mmap` to map `handle→CPU pointer`, then dump the 896-byte regcmd + the 40-byte task descriptor + A/B/C bytes for this known shape.
+
+### M1.2 — regcmd dump + format decoded ✅ (2026-06-12)
+`rknpu_dump.c` (adds `mmap`/`mmap64` hooks → `handle→CPU ptr`, parses the task descriptor, dumps the regcmd as words). For the `[4×32]·[32×16]` matmul the task descriptor decodes as one `rknpu_task`: `enable_mask=0x0d`, `int_mask=0x300`, `int_clear=0x1ffff`, `int_status=0x100`, **`regcfg_amount=108`**, `regcmd_addr→0xffffe000` (handle 1). C output is **fp32** (`0x42000000`=32.0) from fp16 inputs.
+
+**The regcmd is 108 register-writes as `(word0, word1)` u32 pairs, and the encoding is decoded:**
+
+```
+reg_offset = word0 & 0xFFFF
+block_id   = word1 >> 16        # 0x0201, 0x0801, 0x1001 = three NPU blocks
+value      = ((word1 & 0xFFFF) << 16) | (word0 >> 16)
+```
+
+Verified by the **embedded DMA addresses** found in the stream (the patch points for synthesis & resident weights):
+
+| reg (block) | value | = buffer |
+|---|---|---|
+| `0x1070` (0x0201) | `0xffffb000` | A input |
+| `0x1110` (0x0201) | `0xffffc000` | B weight |
+| `0x4020` (0x1001) | `0xffff9000` | C output |
+
+Dimension fields are visible too — `reg 0x1024 → 0x001f0020` (K=32 / K−1=31), `reg 0x1078 → 0x000f000f` (N=16 / N−1=15). The three blocks map to register ranges: `0x1xxx`↔0x0201, `0x3xxx`↔0x0801, `0x4xxx`↔0x1001 (CNA feature / DPU / PPU-core, NVDLA-style). Full dump saved at `/tmp/rknpu/dump_4x32x16.txt`.
+
+**Implication:** the format isn't opaque — it's flat register writes with addresses embedded as split 32-bit fields. The M1.3 *decision gate* (could-the-ISA-generalize) is essentially passed; M1.3 now just needs to map which regs encode M/K/N/strides/quant by sweeping shapes.
+
+**Next — M1.3:** parametric matmul harness (argv M K N), capture regcmds for several shapes, diff to finish the register dictionary; then M2.1 verbatim replay.
