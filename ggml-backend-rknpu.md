@@ -121,6 +121,24 @@ gated to CPU (not supported): 1228
 - **Hybrid `offload_op`**: route only large-M (prefill) MUL_MAT to the NPU per the benchmark verdict.
 - src0-permuted weights (rare) and remaining gated types.
 
+## Milestone 6 (2026-06-12): quantized weights run on the NPU ✅
+
+`supports_op` accepts any block-quantized `src0` with a `to_float` (q4_0/q8_0/q4_K/…); `mul_mat` dequantizes each weight row → fp32 → fp16 and feeds the NPU path. `test-backend-ops -b RKNPU -o MUL_MAT`: NPU-executed cases **181 → 631** (now incl. q4_0 & friends), all match CPU, zero failures. Caveat: this is **dequant→fp16** — broad coverage, but the 4-bit weight expands to fp16 before the NPU, so no memory-bandwidth win (native INT4/INT8 explored in Milestone 8).
+
+## Milestone 7 (2026-06-12): GEMV-vs-GEMM benchmark — the practicality verdict ✅
+
+Standalone steady-state NPU matmul (fp16, weight pre-loaded), `K=2048`:
+
+| workload | shape | NPU |
+|---|---|---|
+| decode GEMV | M=1, N=2048 | 8.1 GFLOP/s (1.04 ms) |
+| decode GEMV (ffn) | M=1, N=5504 | 9.0 GFLOP/s |
+| decode GEMV (lm_head) | M=1, N=32000 | 10.9 GFLOP/s |
+| prefill GEMM | M=256 | 442 GFLOP/s |
+| prefill GEMM | M=512 | 548 GFLOP/s |
+
+**~60× gap** between prefill (GEMM) and decode (GEMV) — the conv/MAC array is starved at batch-1 but near-peak for large-M GEMM. First statement of the **prefill→NPU, decode→CPU** verdict (later refined by the 3-way Milestone 11 and the sustained-vs-burst Milestone 12, which shows the Mali GPU competitive for sustained decode).
+
 ## Milestone 8 (2026-06-12): quant on the NPU — what's actually possible ✅
 
 "Can the backend do quants?" — yes, but with a sharp limitation, measured (`experimental/ggml-rknpu/rknpu_bench_q.c`, timing only):
