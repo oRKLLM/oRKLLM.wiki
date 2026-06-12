@@ -56,13 +56,13 @@ makes, then learn the format by perturbation.
 - **Decision gate:** if the ISA proves too opaque to generalize, fall back to
   *replaying captured regcmds for fixed shapes* (limited but real), or stop here.
 
-## Phase 2 — Replay & synthesize a single matmul  ✅ (M2.1, M2.2 done)
+## Phase 2 — Replay & synthesize a single matmul  ✅ COMPLETE (M2.1, M2.2, M2.3)
 - **M2.1 — verbatim replay.** ✅ Re-issue a captured regcmd via our own `RKNPU_SUBMIT`
   (our `MEM_CREATE` buffers, patched addresses) → reproduce the result **without
   librknnrt**. *Verify:* matches the oracle bit-for-bit.
 - **M2.2 — parameterized fp16 GEMM.** ✅ Generate the regcmd from scratch for arbitrary
   (M,K,N). *Verify:* matches CPU across a shape sweep. **← make-or-break milestone.**
-- **M2.3 — int8 / w8a8 GEMM.** 🔬 The quant format librkllmrt uses (per-channel scales).
+- **M2.3 — int8 / w8a8 GEMM.** ✅ The quant format librkllmrt uses (per-channel scales).
   *Verify:* matches a quantized CPU reference within tolerance.
 
 
@@ -71,6 +71,17 @@ Captured a librknnrt `RKNN_INT8_MM_INT8_TO_INT32` matmul (works; constraint **N%
 - **Element-size-scaled strides** (int8 = 1 byte vs fp16 = 2): `0x1030 = K*N` (was `K*N*2`), `0x1034 = K` (was `K*2`), `0x107c = K/16` (was `K/8`).
 - **Precision-mode registers** (fixed int8 values): `801:3010 = 0x1` (fp16 `0x201`), `1001:4010 = 0x80000000` (fp16 `0xa8000002`), `201:100c`, `1001:4050`, `1001:40c0` differ — to confirm shape-(in)dependence.
 - Data: int8 operands, int32 output; weights layout expected to follow the same `[Ntile][Ktile][·][·]` nesting (N-tile likely 32 for int8). Remaining: derive the int8 tile dims via the encoded probe, apply the precision registers, validate vs CPU. This is w8a8 — the LLM-relevant path.
+
+
+### M2.3 — int8/w8a8 ✅ COMPLETE (2026-06-12)
+From-scratch int8 (`RKNN_INT8_MM_INT8_TO_INT32`) matmul synthesis validated vs CPU for arbitrary M/K/N (4×32×32 … 32×512×256, 0 mismatches). `rknpu_synth_i8.c`. Deltas from fp16:
+- **precision-mode registers** baked into the int8 template (`801:3010=0x1`, `1001:4010=0x80000000`, `100c`, `4050`, `40c0`);
+- **element-size-1 strides**: `0x1030=K*N`, `0x1034=K`, `0x107c=K/16`;
+- **`0x1044=ceil(K/64)`** — int8 reads 64 K-channels per hardware pass;
+- **weights layout `[Ntile(32)][Ktile(32)][32][32]`** — N tiles by **32** (vs fp16's 16), K tiles by 32; feature stays flat `[M][K]`;
+- constraints **K%32, N%32**.
+
+**Phase 2 is complete: from-scratch GEMM synthesis works for both fp16 and int8 (w8a8 — the LLM precision) at arbitrary shapes.** Next: Phase 3 (resident weights — reuse one uploaded weight arena across calls).
 
 ## Phase 3 — Resident weights & a GEMM library
 - **M3.1 — single resident arena.** Upload all weights once into one `MEM_CREATE`
