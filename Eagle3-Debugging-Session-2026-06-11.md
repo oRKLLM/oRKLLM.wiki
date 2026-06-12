@@ -119,6 +119,15 @@ Eagle-3 with this head **cannot work on this Qwen3-VL target** until RKLLM fixes
 
 The addon's `EMBD=2560` assumption + 3×-replication should still be reworked into a configurable target-width + real slice once a working hidden-state source exists — but it's not worth doing until #462 is fixed or a non-VL path is chosen.
 
+### Follow-up (2026-06-12): addon generalized; PyTorch-head converter added
+
+Two pieces of the non-VL path are now in (alpha):
+
+- **Pure-Node PyTorch→safetensors converter** (`src/pt_to_safetensors.js`, `scripts/convert-pt-to-safetensors.mjs`). Several EAGLE-3 heads (e.g. `AngelSlim/Qwen3-1.7B_eagle3`) ship only as `pytorch_model.bin`; the Vulkan loader reads safetensors. The converter reads the torch ZIP + protocol-2 pickle and copies contiguous storage bytes verbatim — validated byte-exact on the 1.7B head (15 tensors, F16/I64/BOOL). The downloader accepts `.bin`/`.pt`/`.pth` and auto-converts on completion.
+- **`vk_eagle.hpp` is no longer hard-coded to Qwen3-VL-4B.** All dims (embd, attn_in, q/kv, intermediate, draft vocab) are derived from the head's safetensors shapes at load; `head_dim` comes from the head's `config.json`; **F16** weights/embeddings are accepted (converted to BF16 for the GEMV shader). Validated on the 1.7B F16 head: loads, derives `embd=2048 q=2048 kv=1024 heads=16/8 inter=6144 vocab=32000`, runs on the Mali GPU (88–92% load).
+
+What this does **not** fix: it's still the v1 single-last-layer-replicated-3× approximation for `fc`. On a normal (non-eagle-export) target like `Qwen3-1.7B-Base`, RKLLM only exposes one hidden layer, so the genuine 3-layer concat is unavailable regardless — acceptance still rides on the v1 approximation. The mechanical path now works end-to-end for any EAGLE-3 head; the open question remains acceptance quality (needs measurement) and a multi-layer feature source.
+
 ## Outcome
 
 - **Symptoms fixed:** no more infinite hang (#2); GPU head loads and runs (#1) — both verified on-board.
@@ -137,6 +146,8 @@ The addon's `EMBD=2560` assumption + 3×-replication should still be reworked in
 - [x] Investigate #4: root cause is rknn-llm **issue #462** — Qwen3-VL `GET_LAST_HIDDEN_LAYER` returns zeros for all but the first ~4 tokens; non-VL models work and return a single layer. *(2026-06-12)*
 - [ ] Track [rknn-llm #462](https://github.com/airockchip/rknn-llm/issues/462); re-test the VL 10240 path once fixed.
 - [ ] Decide the Eagle-3 direction: wait on #462 (VL), pivot to a non-VL head/target (single-layer-trained), or pursue Medusa (single last-layer heads, better matched to RKLLM's normal `GET_LAST_HIDDEN_LAYER`).
-- [ ] Rework the addon's `EMBD=2560` + 3×-replication into a configurable target-width + real slice — only once a working non-zero hidden-state source exists.
+- [x] Generalize the addon dims (derive from safetensors shapes) + accept F16 heads; add a pure-Node PyTorch→safetensors converter. *(2026-06-12; validated on AngelSlim/Qwen3-1.7B_eagle3)*
+- [ ] Replace the 3×-replication with a real low/mid/high slice — only once a working non-zero multi-layer source exists (#462 fix or eagle-export).
+- [ ] Measure acceptance rate of the v1 (single-layer-replicated) 1.7B head on `Qwen3-1.7B-Base` to quantify how usable the non-VL path is.
 - [ ] Add a minimum-acceptance guard so Eagle-3 falls back to plain generate instead of grinding on full per-token KV rollback.
 - [ ] Benchmark the real Mali draft-head forward (~2250 ms measured for k=5) against the NPU verify window before trusting the 3.73× feasibility figure.
