@@ -211,6 +211,18 @@ Works across a **wide range** — pure large-M (512×32×16 ✓), large-M + mode
   *Verify:* `llama-bench` prefill ≈ librkllmrt; correct output.
 - **M5.3 — productionize:** 3-core scheduling, error handling, per-arch graphs.
 
+### M5.1–M5.3 — a REAL model runs end-to-end on the open NPU stack ✅ (2026-06-12)
+Took the standalone-harness route first (prove the whole stack with a real model before wiring the ggml fork). Three increments, all in the regression suite:
+
+- **M5.1 multi-layer body** (`rknpu_model.c`): N stacked decoder layers, each with its own weights; validated NPU-hybrid vs CPU to 24 layers — error grows gracefully (1L 0.0015 → 24L 0.046), no divergence.
+- **M5.2 real weights** + **M5.3 end-to-end forward** (`rknpu_llama2.c`): loads Karpathy's **llama2.c `stories15M`** (real trained Llama: dim 288, 6 layers, 32000 vocab), mmaps the fp32 `.bin`, packs projections + LM head into resident fp16 NPU weights (transposed [out][in]→[in][out]), and runs the full decoder — embed → 6 layers w/ KV cache → final RMSNorm → 32000-vocab logits — matmul on NPU, ops (RMSNorm, **interleaved GPT-J RoPE**, causal softmax, SwiGLU) on CPU. Greedy-generates; **NPU-hybrid logits match a pure-CPU-fp16 reference to worst |Δ| = 0.01 over 12 steps.** A real LLM now runs on the regcmd NPU stack.
+
+**Bugs found + regression-locked this milestone:**
+1. **NPU output-width cap = 8192** (N=16384 silently wrong, N≤8192 exact). The 32000-vocab LM head exposed it. Fixed with **N-tiling** in `rknpu_mm` (weights now pack into `Sk×Sn` = K-split × N-split≤8192 buffers; run accumulates K-slices into each N-slice's columns). `test_mm` now covers N=16384 and the 1×288×32000 LM-head shape.
+2. **Unsigned-arithmetic** in synthetic norm-weight init (`(i+seed)%5-2` underflowed to ~4.3e9) → RMSNorm explosion → fp16 overflow → NaN; the check then **silently passed** (NaN compares false). Hardened to fail on NaN/inf/dead output.
+3. **`maxout` over-allocation** (ignored the actual chunk → a 58 MB LM-head output buffer DMA-synced every submit). Sized to the real chunk.
+
+The reusable library (`rknpu_mm`) + ops are the substance the ggml/llama.cpp-fork integration (M5.1-fork above) will call; that wiring + multi-arch + 3-core scheduling remain.
 
 ### M3.2 — M-tiling scheduler data (the large-M+large-K edge)
 The remaining GEMM edge is the NPU's **internal M-tiling scheduler** (`0x1010`, `0x1040` depend on BOTH M and K). Captured table (value = high16 of the reg word):
