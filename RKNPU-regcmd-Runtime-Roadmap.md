@@ -118,6 +118,11 @@ The fix is to replicate librknnrt's **internal single-task M-scheduler** (one `S
 **Remaining (precisely traced):** K≥2048 and **many-tile (>~5)** have irregular `0x1040` and need the **PC-sequencer data buffer** — `0x101:0x10` (`PC_DATA_ADDR`) + `0x101:0x14` (`PC_DATA_AMOUNT`), with scaled M-fields (seen in librknnrt's 512×512 = 8 tiles). That's the deepest scheduler layer (`RKNPU_OFFSET_PC_DATA_*`), bounded RE. Until then the correct **software M-tiling** (per-tile submit, cap=16384/K fp16 / 32768/K int8) is the universal fallback.
 
 
+
+### M-tiling perf — hybrid, FINISHED for K≤2048 ✅ (2026-06-12)
+`rknpu_hybrid.c`: software-chunk M into **4-tile** pieces (`chunk = 4·32768/K` rows), each ONE single-submit scheduler call (the NPU iterates 4 internal M-tiles), fresh feature/output buffer per chunk. **~8× fewer submits** than per-tile software tiling (per-submit ≈32ms, so this is the real speedup). Validated vs CPU, **any M, K≤2048, 0 mismatches**: 1024×512 (4 submits vs 32), 2048×1024×16, 512×256×256 (**1 submit**), 256×2048, 1024×2048.
+**K≥4096:** the scheduler base `0xb1−15·(2^lg−1)` goes negative at `lg≥4` (K≥4096) — multi-tile there needs captured regs / the PC_DATA buffer; the correct per-tile software path still covers it (slower). So the M-tiling perf is **fast for K≤2048 (the common LLM range), correct for all**.
+
 ## Phase 4 — Transformer ops beyond matmul
 - **M4.1 — non-matmul ops:** RoPE, attention/softmax, RMSNorm, SwiGLU. Simplest first
   pass: **matmul on NPU, everything else on CPU** (ggml hybrid graph).
