@@ -62,8 +62,15 @@ makes, then learn the format by perturbation.
   librknnrt**. *Verify:* matches the oracle bit-for-bit.
 - **M2.2 — parameterized fp16 GEMM.** ✅ Generate the regcmd from scratch for arbitrary
   (M,K,N). *Verify:* matches CPU across a shape sweep. **← make-or-break milestone.**
-- **M2.3 — int8 / w8a8 GEMM.** The quant format librkllmrt uses (per-channel scales).
+- **M2.3 — int8 / w8a8 GEMM.** 🔬 The quant format librkllmrt uses (per-channel scales).
   *Verify:* matches a quantized CPU reference within tolerance.
+
+
+### M2.3 — int8/w8a8 🔬 (deltas mapped) (2026-06-12)
+Captured a librknnrt `RKNN_INT8_MM_INT8_TO_INT32` matmul (works; constraint **N%32** vs fp16's N%16). Same 108-entry regcmd structure; diffing int8 vs fp16 (4×32×32) isolates the precision/element-size deltas:
+- **Element-size-scaled strides** (int8 = 1 byte vs fp16 = 2): `0x1030 = K*N` (was `K*N*2`), `0x1034 = K` (was `K*2`), `0x107c = K/16` (was `K/8`).
+- **Precision-mode registers** (fixed int8 values): `801:3010 = 0x1` (fp16 `0x201`), `1001:4010 = 0x80000000` (fp16 `0xa8000002`), `201:100c`, `1001:4050`, `1001:40c0` differ — to confirm shape-(in)dependence.
+- Data: int8 operands, int32 output; weights layout expected to follow the same `[Ntile][Ktile][·][·]` nesting (N-tile likely 32 for int8). Remaining: derive the int8 tile dims via the encoded probe, apply the precision registers, validate vs CPU. This is w8a8 — the LLM-relevant path.
 
 ## Phase 3 — Resident weights & a GEMM library
 - **M3.1 — single resident arena.** Upload all weights once into one `MEM_CREATE`
