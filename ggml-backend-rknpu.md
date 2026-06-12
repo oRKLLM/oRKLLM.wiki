@@ -138,8 +138,13 @@ gated to CPU (not supported): 1228
 
 **Net:** on RK3588, NPU quant is either dequant→fp16 (have it, no bandwidth win) or full int8×int8 (prefill-only win, needs activation quant). Either way it reinforces the hybrid policy — prefill on NPU (int8 makes it ~1.4 TFLOP/s), decode on CPU. The bandwidth-optimal 4-bit-direct path isn't reachable through this runtime; that's a hard wall, not just effort.
 
-### Open: re-try fp16×int4 with `B_quant_type=2`/`group_size`
-The weight-only int modes may need quant params at create. Worth one more attempt before concluding they're unsupported — if they work, native 4-bit weights (the real LLM bandwidth win) become possible.
+### Confirmed: weight-only int modes are unsupported on this platform
+Re-tested `fp16×int4` and `fp16×int8` with every `B_quant_type` (per-layer/channel/group) and `group_size` — all return `-5` with an explicit runtime error:
+```
+E RKNN: rknn_matmul_create_dynamic_shape, unsupported matmul dtype :
+        RKNN_FLOAT16_MM_INT4_TO_FLOAT32 in this platform   (and ..._INT8...)
+```
+So the bandwidth-optimal **4-bit-weight-direct path is a hard platform limitation** of this RK3588/librknnrt, not a config issue. NPU quant options reduce to: **dequant→fp16** (have it; no bandwidth win) or **int8×int8** (prefill win, needs activation int8 quant). Decode stays CPU-bound either way.
 
 ## Next steps (worklist)
 
