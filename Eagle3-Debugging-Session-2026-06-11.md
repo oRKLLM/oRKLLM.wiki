@@ -128,6 +128,30 @@ Two pieces of the non-VL path are now in (alpha):
 
 What this does **not** fix: it's still the v1 single-last-layer-replicated-3× approximation for `fc`. On a normal (non-eagle-export) target like `Qwen3-1.7B-Base`, RKLLM only exposes one hidden layer, so the genuine 3-layer concat is unavailable regardless — acceptance still rides on the v1 approximation. The mechanical path now works end-to-end for any EAGLE-3 head; the open question remains acceptance quality (needs measurement) and a multi-layer feature source.
 
+### End-to-end run on the 1.7B non-VL head (2026-06-12): v1 ≈ 0% + a verify crash
+
+Drove the full pipeline on `Qwen3-1.7B-Base` (target) + `AngelSlim/Qwen3-1.7B_eagle3` (head, converted + base embeddings from `Qwen/Qwen3-1.7B-Base`). Two findings, both important:
+
+1. **v1 acceptance ≈ 0% — the draft is degenerate.** A controlled single-batch probe (GET_HIDDEN → GPU draft → verify) produced `draft=[16485,16485,16485,16485,16485,16485,16485,16485]` — the same token eight times, `accepted=0/8`. The single-last-layer-replicated-3× `fc` input collapses to a fixed argmax that reproduces itself when fed back. This confirms the v1 approximation is **not viable**; the head needs the real low/mid/high features (or retraining on last-layer features). *(Caveat: this AngelSlim head's `eos=151645` suggests it was trained for the instruct model, while the board target is `-Base` — a base-vs-instruct mismatch compounds the v1 problem.)*
+
+2. **The verify path itself segfaults the runtime.** `GET_LOGITS` over draft tokens trips an internal **ggml** assert and crashes:
+   ```
+   :0: GGML_ASSERT(mask->ne[0] == a->ne[0]) failed   → SIGSEGV
+   ```
+   Isolated per-variant probes pinned it down:
+   | verify call | result |
+   |---|---|
+   | token-input + `keep_history=true` (what Eagle uses) | **segfault** (ggml mask assert) |
+   | prompt-input + `keep_history=false` | **works** — returns full logits `[151936 × ntok]` |
+
+   So the crash is specific to the **append-k-draft-tokens-with-keep_history** verification, not `GET_LOGITS` itself. A workaround direction: verify by reprocessing the context fresh (no `keep_history` append) — costs a full re-prefill per step but avoids the assert. **Not worth implementing until the draft produces non-degenerate tokens (finding 1).**
+
+3. **A crashed worker leaks the NPU handle.** When the rkllm worker segfaults, leftover processes keep the NPU allocated (`RKNN: failed to allocate handle ... Bad address`), wedging *all* subsequent loads until they're `kill -9`'d. The board recovered fully once the stuck PIDs were killed.
+
+**Robustness fix shipped (alpha):** a dead worker no longer crashes the server. Previously the worker's IPC `'error'` (`ERR_IPC_CHANNEL_CLOSED` on send to a dead channel) was unhandled and took the whole process down. Now the pool attaches persistent `'error'`/`'exit'` guards at the fork sites (marks the slot unloaded on unexpected exit) and `eagle.js` rejects cleanly on worker death / send failure and ends generation gracefully on a rollback failure.
+
+**Net:** Eagle-3 on RKLLM faces three stacked blockers — degenerate v1 draft (needs real multi-layer features), the `GET_LOGITS` keep_history verify crash, and (for VL) the #462 zero-hidden bug. The realistic unlock is an **rkllm-toolkit EAGLE export** of a non-VL target that natively returns the 3 aux layers (the VL model already proved the runtime *can* return 4 blocks), which would address the draft quality; the verify crash still needs a keep_history-free path.
+
 ## Outcome
 
 - **Symptoms fixed:** no more infinite hang (#2); GPU head loads and runs (#1) — both verified on-board.
@@ -147,7 +171,9 @@ What this does **not** fix: it's still the v1 single-last-layer-replicated-3× a
 - [ ] Track [rknn-llm #462](https://github.com/airockchip/rknn-llm/issues/462); re-test the VL 10240 path once fixed.
 - [ ] Decide the Eagle-3 direction: wait on #462 (VL), pivot to a non-VL head/target (single-layer-trained), or pursue Medusa (single last-layer heads, better matched to RKLLM's normal `GET_LAST_HIDDEN_LAYER`).
 - [x] Generalize the addon dims (derive from safetensors shapes) + accept F16 heads; add a pure-Node PyTorch→safetensors converter. *(2026-06-12; validated on AngelSlim/Qwen3-1.7B_eagle3)*
-- [ ] Replace the 3×-replication with a real low/mid/high slice — only once a working non-zero multi-layer source exists (#462 fix or eagle-export).
-- [ ] Measure acceptance rate of the v1 (single-layer-replicated) 1.7B head on `Qwen3-1.7B-Base` to quantify how usable the non-VL path is.
+- [x] Measure v1 acceptance on the 1.7B head: **≈ 0% (degenerate draft, same token ×8)** — v1 single-layer replication is not viable. *(2026-06-12)*
+- [x] Harden against worker crashes so a dead worker can't take down the server. *(2026-06-12, alpha)*
+- [ ] Replace the 3×-replication with a real low/mid/high slice — needs a non-zero multi-layer source (rkllm-toolkit EAGLE export of a non-VL target, or #462 fix).
+- [ ] Verify path: implement a `keep_history`-free GET_LOGITS verify (reprocess context) to dodge the `GGML_ASSERT(mask->ne[0]==a->ne[0])` segfault — only once the draft is non-degenerate.
 - [ ] Add a minimum-acceptance guard so Eagle-3 falls back to plain generate instead of grinding on full per-token KV rollback.
 - [ ] Benchmark the real Mali draft-head forward (~2250 ms measured for k=5) against the NPU verify window before trusting the 3.73× feasibility figure.
