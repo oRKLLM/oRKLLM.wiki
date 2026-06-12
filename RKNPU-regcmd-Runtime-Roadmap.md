@@ -42,7 +42,7 @@ These give us a known-good NPU result to diff against and the memory layer we ne
 The keystone RE. We have a *validated* matmul (`mmtest`); capture the regcmd it
 makes, then learn the format by perturbation.
 
-- **M1.1 — ioctl trace shim.** `LD_PRELOAD` an `ioctl()` interposer that logs every
+- **M1.1 — ioctl trace shim.** ✅ `LD_PRELOAD` an `ioctl()` interposer that logs every
   RKNPU ioctl during `mmtest`: `MEM_CREATE` (size/handle/`dma_addr`/flags),
   `MEM_MAP`, `SUBMIT` (`regcfg_amount`, task count, `core_mask`, `task_obj_addr`).
   *Verify:* full call sequence + buffer inventory printed for the known matmul.
@@ -114,3 +114,31 @@ makes, then learn the format by perturbation.
 [#462]: https://github.com/airockchip/rknn-llm/issues/462
 [ggml-backend-rknpu]: https://github.com/oRKLLM/oRKLLM/wiki/ggml-backend-rknpu
 [RKLLM-Runtime-Internals]: https://github.com/oRKLLM/oRKLLM/wiki/RKLLM-Runtime-Internals
+
+---
+
+## Progress log
+
+### M1.1 — ioctl trace shim ✅ (2026-06-12)
+`rknpu_trace.c` (`LD_PRELOAD` `ioctl` interposer, in `experimental/ggml-rknpu/`) run against the validated `[4×32]·[32×16]` fp16 matmul (`mmtest`, result CORRECT). Full submission anatomy captured:
+
+**Buffer inventory** (6× `MEM_CREATE`, each one 4 KB page, IOMMU domain 0, `core_mask=0x1`):
+
+| handle | synced bytes | dir | role |
+|---|---|---|---|
+| 1 | **896** | →dev | **regcmd stream** (the register-command ISA) |
+| 2 | 40 | — | task descriptor — one `rknpu_task` (40 B); `task_obj_addr` points here |
+| 3 | 1024 | →dev | B weight `[32×16]` fp16 |
+| 4 | 256 | →dev | A input `[4×32]` fp16 |
+| 5 | 1024 | — | second 1024 B (reordered-B / scratch — TBD in M1.2) |
+| 6 | 256 | ←dev | C output `[4×16]` |
+
+**Sequence:** `ACTION` probes (`GET_HW_VERSION`→`0x46495245`="FIRE"; `GET_DRV_VERSION`→`0x38c`=**v0.9.8**; `POWER_ON`→ -1 already-on; `SET_PROC_NICE`=-19; `GET_IOMMU_EN`=1 before each alloc) → 6× `MEM_CREATE`+`MEM_MAP`+`MEM_SYNC(0x3)` → `MEM_SYNC(→dev)` on regcmd/B/A → **one `SUBMIT`** (`flags=0x5`, `timeout=6000`, `task_number=3`, `task_counter=3`, `core_mask=0x1`, `hw_elapse_time=11667 µs`) → `MEM_SYNC(←dev)` on C → `MEM_DESTROY`.
+
+**Findings:**
+- The whole matmul is **896 bytes of regcmd** (handle 1) + a 40-byte task descriptor pointing at it. That's small and tractable to decode.
+- `MEM_CREATE` flags: `0x403` = NON_CONTIGUOUS|CACHEABLE|IOMMU_LIMIT_IOVA_ALIGNMENT; the task buffer adds `KERNEL_MAPPING` (`0x40b`).
+- IOVA `dma_addr`s are handed out top-down (`0xffffe000`, `0xffffd000`, …) — the regcmd almost certainly references A/B/C by these device addresses, so M1.3's address-localization should be straightforward by diffing.
+- Single core only (`core_mask=0x1`) for this tiny op — multi-core comes later (M5.3).
+
+**Next — M1.2:** hook `mmap` to map `handle→CPU pointer`, then dump the 896-byte regcmd + the 40-byte task descriptor + A/B/C bytes for this known shape.
