@@ -121,6 +121,26 @@ gated to CPU (not supported): 1228
 - **Hybrid `offload_op`**: route only large-M (prefill) MUL_MAT to the NPU per the benchmark verdict.
 - src0-permuted weights (rare) and remaining gated types.
 
+## Milestone 8 (2026-06-12): quant on the NPU — what's actually possible ✅
+
+"Can the backend do quants?" — yes, but with a sharp limitation, measured (`experimental/ggml-rknpu/rknpu_bench_q.c`, timing only):
+
+| dtype | decode GEMV (M=1) | prefill GEMM (M=512) |
+|---|---|---|
+| fp16 × fp16 | 7.7 GFLOP/s | 534 GFLOP/s |
+| **int8 × int8** | **12.6** | **1391** (2.6× fp16) |
+| fp16 × int8 (weight-only) | **create FAILED** | **create FAILED** |
+| fp16 × int4 (weight-only) | **create FAILED** | **create FAILED** |
+
+- **Quantized weights run today via dequant→fp16** (Milestone 6, 631 cases) — correct, but the 4-bit weight expands to fp16 before the NPU, so **no memory-bandwidth win** (the main point of quant, esp. for decode).
+- **The ideal LLM mode — fp16 activations × int4/int8 weights — fails `rknn_matmul_create`** on this RK3588/librknnrt (likely needs explicit `B_quant_type`/`group_size`/scale setup, or is genuinely unsupported — the "no fp×int mixing" limitation marty1885 reported). So there's no easy direct weight-only-quant NPU path here.
+- **int8 × int8 works and is 2.6× fp16 for prefill** (1391 GFLOP/s ≈ 1.4 TFLOP/s), but requires quantizing *activations* to int8 too (dynamic quant + accuracy handling) and still leaves decode GEMV at ~12 GFLOP/s (< CPU).
+
+**Net:** on RK3588, NPU quant is either dequant→fp16 (have it, no bandwidth win) or full int8×int8 (prefill-only win, needs activation quant). Either way it reinforces the hybrid policy — prefill on NPU (int8 makes it ~1.4 TFLOP/s), decode on CPU. The bandwidth-optimal 4-bit-direct path isn't reachable through this runtime; that's a hard wall, not just effort.
+
+### Open: re-try fp16×int4 with `B_quant_type=2`/`group_size`
+The weight-only int modes may need quant params at create. Worth one more attempt before concluding they're unsupported — if they work, native 4-bit weights (the real LLM bandwidth win) become possible.
+
 ## Next steps (worklist)
 
 - [x] **Memory layer** validated on hardware (Milestone 1, raw DRM `MEM_*`).
