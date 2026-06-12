@@ -315,6 +315,38 @@ Fixed (`dmc` + cpufreq governors → `performance`) and re-measured, **Qwen3-1.7
 ### Methodology lesson (the big one)
 **Always verify the board isn't power-throttled before benchmarking, and always match quant.** Every decode number across this entire log before M15 was taken at ¼ DRAM clock; the qualitative "decode is bandwidth-bound" held, but the CPU-vs-NPU *ranking* inverted once the confound was removed. A web-search control metric is what exposed it — when your number is 2.5× off the community's for the same model, the bench rig is suspect, not the conclusion.
 
+## Milestone 16 (2026-06-12): the prefill gap — why it's structural, and the KV-cache reality ✅
+
+After M15 (full DDR, matched quant) the *only* remaining gap is prefill: librkllmrt **134 tok/s** vs CPU llama.cpp **~90–95**. Can open llama.cpp close it? Measured, Qwen3-1.7B Q4_0, pp256, full DDR:
+
+| config | prefill (tok/s) |
+|---|---|
+| CPU only (4×A76 ceiling) | 89.8 |
+| CPU, 4 big cores pinned (`taskset -c 4-7 -t 4`) | 94.6 |
+| CPU, 6 threads (spills onto A55) | 67.8 ⚠️ |
+| CPU + ggml-rknpu prefill offload (MIN_M=16) | 94.8 |
+| **librkllmrt (full-model NPU)** | **134** |
+
+**Neither open path reaches it:**
+- **CPU is at its silicon ceiling (~94).** The A76 has `asimddp` (dotprod) but **no `i8mm`**; ~94 tok/s is the 4×A76 dotprod-GEMM limit (≈0.3 INT8 TOPS). Thread/quant tricks don't get past it — 6 threads is *slower* (the 4×A55 little cores drag the barrier). The NPU's 134 comes from dedicated 6-TOPS matmul silicon.
+- **The per-op NPU backend stays upload-bound (+5% only).** Even at M=256 each weight is dequantized (q4→fp16), transposed, padded and re-uploaded every forward pass; a 1.7B model has ~196 weight matrices vs the 32-slot weight cache → thrash. The matmul is fast; feeding it isn't.
+- **librkllmrt wins because weights are NPU-resident in native int8**, staged once at load. Its prefill lead is a direct consequence of full-model offload — exactly what a per-op ggml backend cannot replicate.
+
+### KV cache is NOT compatible across runtimes (corrects the M15 "hybrid" aside)
+A tempting hybrid — prefill on librkllmrt, decode on llama.cpp — is **impossible**: the KV caches can't cross.
+- Separate runtimes, separate memory: librkllmrt's KV lives in the closed NPU runtime (`.rkllmcache` format); llama.cpp's is ggml tensors in host/GPU memory. No API bridges them mid-sequence.
+- Different numerics/layout: w8a8 + librkllmrt RoPE/attention vs q4_0 + llama.cpp — K/V differ in quant, per-layer/head layout, and values. Byte-incompatible *and* numerically divergent.
+- oRKLLM's prefix cache (`src/cache.js`) is `.rkllmcache`-specific; llama.cpp has its own `llama_state_seq_save_file`. The two prefix caches are mutually unreadable.
+
+So the only real cross-runtime hybrid is **per-request engine selection** (route a whole request to one engine — no KV sharing). Intra-llama.cpp NPU-prefill+CPU-decode shares the ggml KV but only buys +5%.
+
+### Verdict — how to address the prefill gap
+1. **Eliminate it, don't optimize it (best ROI, already built).** For chat, only the new turn needs prefill; the prefix is unchanged. oRKLLM's prefix KV cache + `prefillAndCache` already skip re-prefill (63–100% reduction). Invest in hit-rate/window, not raw GEMM speed.
+2. **Keep librkllmrt for prefill-heavy / long-cold-prompt work.** Its 1.4–1.85× prefill win is real and structural; pair it with CPU llama.cpp for decode/features via per-request routing.
+3. **Match it openly only by re-implementing full-model NPU offload** (resident native-int8 weights). Multi-month; rebuilds librkllmrt's core. Narrow niche.
+
+**The prefill gap is the one thing the NPU genuinely does better — and it's structural, not a tuning miss.**
+
 ## Next steps (worklist)
 
 - [x] **Memory layer** validated on hardware (Milestone 1, raw DRM `MEM_*`).
