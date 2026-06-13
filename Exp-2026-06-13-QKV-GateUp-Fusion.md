@@ -1,6 +1,6 @@
 # Experiment — QKV / gate-up matmul fusion
 
-**Date:** 2026-06-13 · **Status:** ❌ RULED OUT (opt-in, off by default) · **Path:** `ggml-ork`
+**Date:** 2026-06-13 · **Status:** ⚖️ NEUTRAL on 1.7B — not worth the complexity (opt-in, off by default) · **Path:** `ggml-ork`
 
 ## Hypothesis
 
@@ -47,11 +47,19 @@ for (int i = 0; i < ng; i++) {                 // scatter + dequant into each ds
 }
 ```
 
-## Results
+## Benchmark (standardized — 2026-06-13)
 
-- Correct (coherent output); matmul count dropped **7951 → 6821**.
-- **Decode: 9.4 → 6.4 tok/s — SLOWER.**
+Qwen3-1.7B-w8a8, `llama-bench` (decode-only `-p 0 -n 128` to isolate the decode arm, prefill from the full matrix), `-r 2`, DDR 2112 / CPU 2.4 GHz. Both arms all-NPU (`ORK_MINM=1`).
+
+| Config | pp512 | tg128 |
+|---|---|---|
+| all-NPU (`ORK_MINM=1`) | 131.42 ± 2.29 | 5.03 ± 0.15 |
+| + fusion (`ORK_FUSE=1`) | 136.03 ± 1.53 | 5.10 ± 0.02 |
+
+## Historical result (non-standard)
+
+An earlier run on **Qwen2.5-0.5B** via `llama-cli` showed decode **9.4 → 6.4 — slower**, and matmul count dropping 7951 → 6821.
 
 ## Verdict
 
-❌ Ruled out. The wide fused matmul + strided scatter cost **more** than the 2 saved submits. The premise was wrong: the NPU per-matmul cost **scales with work**, it is not a fixed floor that fusion can amortize. Three small multi-core submits already overlap the 3 NPU cores; one wide submit serializes that. Left in behind `ORK_FUSE=1` for resurrection on larger models / a tuned scatter, per the "keep experiments runnable" rule. This closed the last *theoretical* on-NPU decode lever.
+⚖️ **Revised under the standard.** On the reference 1.7B model with `llama-bench`, fusion is **neutral** — decode 5.10 vs 5.03 and prefill 136 vs 131 are both within run-to-run noise, **not** the clear loss seen earlier on 0.5B/`llama-cli`. The result is model- and method-dependent; the earlier "ruled out, slower" verdict was a non-standard measurement. Net: fusion buys nothing measurable here and adds complexity (wide matmul + strided scatter), so it stays **off by default** behind `ORK_FUSE=1` — kept runnable for larger models / a tuned scatter. Either way it is not a decode lever on this model.

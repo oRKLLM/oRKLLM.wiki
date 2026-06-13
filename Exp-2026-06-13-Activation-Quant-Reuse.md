@@ -38,11 +38,17 @@ The ctx fields that carry the cached activation between calls:
 const void * last_src1 = nullptr; int last_M = 0, last_K = 0;   // holds while ctx->ai/as match
 ```
 
-## Results
+## Benchmark (standardized — 2026-06-13)
 
-- Activation-quant time **−37%** (40 ms → 25 ms over the run).
-- **End-to-end decode: <1% change** — quant was only ~2% of the 98%-NPU-floor decode.
+Qwen3-1.7B-w8a8, `llama-bench` (`-r 2`, decode arm isolated with `-p 0 -n 128`), DDR 2112 / CPU 2.4 GHz. Both all-NPU (`ORK_MINM=1`); the only difference is `ORK_NOREUSE`.
+
+| Config | pp512 | tg128 |
+|---|---|---|
+| reuse on (default) | **131.42 ± 2.29** | 5.03 ± 0.15 |
+| reuse off (`ORK_NOREUSE=1`) | 121.70 ± 3.16 | 5.13 ± 0.01 |
+
+Micro-level (earlier): activation-quant time **−37%** (40 → 25 ms over the run).
 
 ## Verdict
 
-✅ Kept (it's free and correct), but **marginal**. Confirms the CPU-side ceiling is ~3% (quant 2% + dequant 1%); the decode floor (~11 tok/s) is hardware (submit latency), not quant. This was the **last** bit of decode headroom on the CPU side — now exhausted. The real decode answer turned out to be [routing decode to the CPU entirely](Exp-2026-06-13-Hybrid-M-Gate).
+✅ **Kept — and the standard relocates the benefit to prefill.** Reuse gives **~8% prefill** (131.4 vs 121.7, outside the error bars) but is **neutral on decode** (5.03 vs 5.13 — within noise). That makes sense: in prefill the shared activation (Q/K/V off the normed hidden state; gate/up off the same x) is a large M×K quantization done once instead of 2–3×; in M=1 decode the quant is tiny vs the 98%-NPU-submit floor. Confirms the CPU-side decode ceiling is ~3% (quant 1% + dequant 1% on the reference profile); the decode answer is [routing decode to the CPU](Exp-2026-06-13-Hybrid-M-Gate), not quant tricks. Free and correct, so kept on.

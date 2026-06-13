@@ -36,6 +36,19 @@ bsync(fd,&O,RKNPU_MEM_SYNC_FROM_DEVICE);
 - The batched ioctl (`task_number>1`) **TIMES OUT**: `task counter: 0x0`, the NPU dispatches nothing; the kernel soft-resets and recovers. A naive `task[]` / subcore config does not drive multi-task execution.
 - **Premise was also wrong:** the closed runtime's captured **12-task** submit is **one** matmul's program (4 sub-tasks × 3 subcores), **not** multiple matmuls batched. So librkllmrt also does ~1 submit/matmul and pays the **same** floor (~11 tok/s on 1.7B, which ork-driver matches).
 
+## Benchmark (standardized — 2026-06-13)
+
+This is a **kernel-level submit probe, not model inference**, so the tok/s standard doesn't apply (per the [methodology](Benchmark-Standards-and-Methodology), probe experiments report the probe result). Re-confirmed on RK3588:
+
+```
+$ sudo ./batch_probe 2
+batched SUBMIT: Connection timed out
+submit-batching probe (single core, int8 896x896):
+  ntask=2  rc=-1 (wedge/dims)
+```
+
+`ntask=2` batched into one `RKNPU_SUBMIT` → the ioctl times out (`-1`), the NPU dispatches nothing. The kernel rejects naive multi-task submits; result is stable across runs.
+
 ## Verdict
 
 ❌ Ruled out twice over: the kernel rejects naive cross-matmul batching, **and** the reference runtime doesn't use it. The per-matmul submit floor (~134 µs ioctl/IRQ) is **inherent hardware**, not a lever. Decode multi-core already overlaps the 3 cores (207 µs vs 350 µs single).

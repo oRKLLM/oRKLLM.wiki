@@ -36,6 +36,18 @@ if (ctx->profile) { double t3 = ork_now_us();
 - A small 0.5B projection (K=896) costs the **same** ~200 µs as a giant standalone 2048² matmul — because the `RKNPU_SUBMIT` round-trip (ioctl → job-queue → NPU → IRQ → sync) dominates, not the math.
 - ~168 matmuls/token (7 proj × 24 layers) → **~34 ms submit floor/token**. Governors verified at performance (not throttling/DDR).
 
+## Benchmark (standardized — 2026-06-13, reference model)
+
+Re-confirmed on Qwen3-1.7B-w8a8, all-NPU (`ORK_MINM=1 ORK_PROFILE=1`), warm, DDR 2112 / CPU 2.4 GHz:
+
+```
+ork profile: 9653 matmuls | quant 48ms (1%) run 3658ms (98%) dequant 21ms (1%) | 386.1 us/matmul
+ork profile: decode  (M=1)  9267 matmuls, run 359.0 us/matmul
+ork profile: prefill (M>1) 386 matmuls, avgM 6.0, run 859.8 us/matmul (143.30 us/row)
+```
+
+NPU run is **98%** of decode at ~386 µs/matmul on the reference model too — the floor is model-independent, exactly as predicted. End-to-end (standard `llama-bench`): all-NPU decode 5.03 tok/s, hybrid 9.52, CPU 9.43.
+
 ## Verdict
 
 🎯 Confirmed: decode is **submit-latency-floor-bound**. The CPU has no per-op floor (small int8 GEMM in tens of µs across 8 NEON cores), so a tuned RK3588 CPU **beats** the NPU on small-model decode (26 tok/s on 0.5B). Standalone benches looked great only because they amortized the floor over one giant matmul in a tight loop — the opposite of a transformer's many small ops. This is the central finding that frames every later decode experiment ([fusion](Exp-2026-06-13-QKV-GateUp-Fusion), [task-batching](Exp-2026-06-13-Task-Batching), [activation reuse](Exp-2026-06-13-Activation-Quant-Reuse), [hybrid M-gate](Exp-2026-06-13-Hybrid-M-Gate)).

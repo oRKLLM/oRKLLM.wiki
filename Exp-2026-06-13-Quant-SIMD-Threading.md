@@ -39,6 +39,16 @@ for (int m = 0; m < M; m++) { /* per-row quant as above */ }
 - SIMD-friendly: 9.66 → **9.78** tok/s (marginal, kept).
 - OpenMP threading: 9.66 → **5.69** tok/s — **net hurt** (~400 tiny parallel regions/token of fork/join overhead + contention with ggml's own threadpool).
 
+## Benchmark (standardized — 2026-06-13)
+
+The threaded arm was reverted and never committed, so it can't be re-run to standard. What the standardized profile **does** show on the reference model (Qwen3-1.7B-w8a8, all-NPU, `ORK_PROFILE=1`) is that quant/dequant is a tiny slice — so no quant micro-optimization (SIMD or threading) can move decode much:
+
+```
+ork profile: 9653 matmuls | quant 48ms (1%) run 3658ms (98%) dequant 21ms (1%) | 386.1 us/matmul
+```
+
+Quant **1%** + dequant **1%** = 2% of decode; the NPU submit is 98%. The historical SIMD/threading numbers (9.66 → 9.78 kept; 9.66 → 5.69 threading, reverted) were on Qwen2.5-0.5B via `llama-cli`.
+
 ## Verdict
 
 ⚖️ SIMD kept; threading reverted. **Definitive conclusion:** the ORK path is **not** quant/dequant-bound — it is **NPU-submit-latency-bound** (~0.2–0.5 ms × ~200 matmuls/token ≈ the flat ~10 tok/s seen for both 135M and 0.5B). CPU-side micro-optimization is the wrong lever; this experiment is what established that. See [Submit-latency-floor profiling](Exp-2026-06-12-Submit-Floor-Profiling).

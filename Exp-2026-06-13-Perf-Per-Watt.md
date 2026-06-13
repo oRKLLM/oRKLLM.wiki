@@ -22,6 +22,17 @@ for z in /sys/class/thermal/thermal_zone*; do printf '%s %s\n' "$(cat $z/type)" 
   - NPU int8: 9.07 tok/s, SoC 58 °C / bigcore 60 °C / npu 56 °C, 17.5 s
   - CPU 8-thread: 26.45 tok/s, SoC 65 °C / bigcore 69 °C / npu 61 °C, 6.0 s
 
+## Benchmark (standardized — 2026-06-13)
+
+Throughput to standard (Qwen3-1.7B-w8a8, `llama-bench -r 2`, DDR 2112 / CPU 2.4 GHz) — needed because perf/watt = throughput ÷ power:
+
+| Config | pp512 | tg128 |
+|---|---|---|
+| hybrid (NPU prefill + CPU decode) | 135.28 ± 0.97 | 9.52 ± 0.04 |
+| pure CPU | 35.49 ± 0.23 | 9.43 ± 0.18 |
+
+Decode tok/s is ~equal (hybrid routes decode to CPU); prefill is 3.8× on the NPU. **Power is the missing axis** — see below. The thermal proxy numbers are from the earlier 0.5B sustained-load test; a standardized perf/watt needs an external meter on the reference model.
+
 ## Verdict
 
 ⚠️ The NPU runs ~7–9 °C cooler ⇒ lower **instantaneous** power (✓ the low-power intuition). **But energy/token likely favours the CPU for small models:** energy = power × time, and the CPU is 2.9× faster (finishes in ~1/3 the wall time), so its speed beats the NPU's lower power. The NPU's perf/watt edge should appear on **larger** models (CPU becomes bandwidth-bound → throughput collapses while power stays high; NPU power + throughput stay flat). **A definitive perf/watt verdict needs an external meter + a 1.5B+ model.** Honest summary: lower-power = NPU; perf/watt for small models = likely CPU.

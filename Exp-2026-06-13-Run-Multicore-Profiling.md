@@ -59,6 +59,17 @@ run_multicore: setup 9.0 µs (2%)   submit 365.2 µs (97%)   copy 1.0 µs (0%)
 
 Per decode matmul: machinery (setup + copy) = **10 µs / call (3%)**; the other **97% is genuine NPU submit**.
 
+## Benchmark (standardized — 2026-06-13, reference model)
+
+Re-confirmed on Qwen3-1.7B-w8a8, all-NPU (`ORK_MINM=1 ORK_PROFILE=1`), warm, DDR 2112 / CPU 2.4 GHz:
+
+```
+ork profile: run_multicore 9653 calls | setup 114ms (3%) submit 3531ms (97%) copy 11ms (0%)
+            | 378.8 us/call (setup 11.9 submit 365.8 copy 1.1)
+```
+
+Machinery (setup 11.9 µs + copy 1.1 µs = **13 µs/call, 3%**) is unchanged from the first measurement; **97% is the genuine NPU submit**. The end-to-end consequence is documented in [Hybrid M-Gate](Exp-2026-06-13-Hybrid-M-Gate) (all-NPU decode 5.03 vs CPU 9.43 tok/s).
+
 ## Verdict
 
 ❌ **Hypothesis refuted.** There is no fat to trim in `run()` — the machinery is already lean. The open-vs-closed gap is **not** addressable by optimizing CPU-side run() code. This redirected the effort: the real lever is *which matmuls go to the NPU at all* (decode M=1 should not) → led directly to the [Hybrid M-Gate](Exp-2026-06-13-Hybrid-M-Gate). A negative result that saved a wild-goose optimization.

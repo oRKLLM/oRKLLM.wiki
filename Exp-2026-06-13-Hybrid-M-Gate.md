@@ -45,12 +45,14 @@ llama-bench -m qwen3_1.7b.gguf -p 512 -n 128 -t 8 -r 2
 
 ## Results
 
+Standardized run, `llama-bench -p 512 -n 128 -r 2`, DDR 2112 / CPU 2.4 GHz, 2026-06-13 (all-NPU decode isolated with `-p 0 -n 128`):
+
 | Config | pp512 (prefill) | tg128 (decode) |
 |---|---|---|
-| **Hybrid (M≥32→NPU)** | **130.94** | **9.46** |
-| Pure CPU (`ORK_OFF=1`) | 35.44 | 9.52 |
-| All-NPU (`ORK_MINM=1`) | 129.21 | ~4.7 |
-| librkllmrt (closed) | 184 | 11.58 |
+| **Hybrid (`ORK_MINM=32`)** | **135.28 ± 0.97** | **9.52 ± 0.04** |
+| Pure CPU (`ORK_OFF=1`) | 35.49 ± 0.23 | 9.43 ± 0.18 |
+| All-NPU (`ORK_MINM=1`) | 131.42 ± 2.29 | 5.03 ± 0.15 |
+| librkllmrt (closed, same model, warm) | 184 | 11.58 |
 
 ## Verdict
 

@@ -42,10 +42,23 @@ Teardown:
 for (auto & kv : ctx->wcache) ork_w_free(kv.second.w);
 ```
 
+## Benchmark (standardized — 2026-06-13)
+
+Qwen3-1.7B-w8a8, all-NPU (`ORK_MINM=1`), DDR 2112 / CPU 2.4 GHz. The "off" arm uses the new `ORK_NOCACHE=1` knob (re-pack the weight every matmul + free), benchmarked with reduced tokens since it is pathologically slow.
+
+| Config | pp512 | tg128 |
+|---|---|---|
+| cache on (default) | 131.42 ± 2.29 | 5.03 ± 0.15 |
+| cache off (`ORK_NOCACHE=1`) | **`CREATE: Bad address` — fails to run** | — |
+
+The standardized A/B is **binary**: with weight caching the model runs; without it, re-packing every matmul reproduces the original ork `bcreate` EFAULT (`CREATE: Bad address`) and the run dies. Caching isn't an optimization here so much as a correctness prerequisite at 1.7B scale.
+
+Earlier (SmolLM2-135M, when no-cache still limped along): **decode 17×, 0.53 → 9.34 tok/s** (107 ms/token).
+
 ## Results
 
 - **Decode 17×: 0.53 → 9.34 tok/s** (107 ms/token) on SmolLM2-135M.
-- Also removed the intermittent `CREATE: Bad address` (ork `bcreate` EFAULT) caused by per-call `MEM_CREATE` churn.
+- Also removed the intermittent `CREATE: Bad address` (ork `bcreate` EFAULT) caused by per-call `MEM_CREATE` churn — reconfirmed 2026-06-13 via `ORK_NOCACHE=1`.
 
 ## Verdict
 

@@ -7,6 +7,7 @@ Engineering investigations, hardware research, and findings for **oRKLLM** — t
 ## Experiment Log
 
 - **[Experiment Log](Experiment-Log)** — running blog of NPU experiments (ork-driver → ggml-ork → llama.cpp), most recent on top. Each entry links to a full writeup with the actual code (commit + symbol + env-knob), method, and measured result.
+- **[Benchmark Standards & Methodology](Benchmark-Standards-and-Methodology)** — the canonical procedure every perf number must follow (same model, `llama-bench` warm, governors verified, prefill + decode, ≥2 runs) and the env knobs for A/B arms.
 
 ## Investigations & Findings
 
