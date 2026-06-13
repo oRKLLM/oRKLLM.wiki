@@ -4,6 +4,10 @@ Engineering investigations, hardware research, and findings for **oRKLLM** — t
 
 > **For architecture, setup, deployment, and API reference, see [`AGENTS.md`](https://github.com/oRKLLM/oRKLLM/blob/main/AGENTS.md) and [`README.md`](https://github.com/oRKLLM/oRKLLM/blob/main/README.md) in the repo.** This wiki is for *investigations and findings* — empirical hardware research, debugging sessions, and conclusions that inform the code but don't belong in the architecture docs.
 
+## Experiment Log
+
+- **[Experiment Log](Experiment-Log)** — running blog of NPU experiments (ork-driver → ggml-ork → llama.cpp), most recent on top. Each entry links to a full writeup with the actual code (commit + symbol + env-knob), method, and measured result.
+
 ## Investigations & Findings
 
 - **[NPU Inference Optimization](NPU-Inference-Optimization)** — speculative decoding, `prefillAndCache`, FP8 KV cache verdict, the reverse-engineered `.rkllmcache` format.
