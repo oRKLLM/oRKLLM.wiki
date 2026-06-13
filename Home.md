@@ -4,10 +4,12 @@ Engineering investigations, hardware research, and findings for **oRKLLM** — t
 
 > **For architecture, setup, deployment, and API reference, see [`AGENTS.md`](https://github.com/oRKLLM/oRKLLM/blob/main/AGENTS.md) and [`README.md`](https://github.com/oRKLLM/oRKLLM/blob/main/README.md) in the repo.** This wiki is for *investigations and findings* — empirical hardware research, debugging sessions, and conclusions that inform the code but don't belong in the architecture docs.
 
-## Experiment Log
+## Experiment Log (in the ork-driver wiki)
 
-- **[Experiment Log](Experiment-Log)** — running blog of NPU experiments (ork-driver → ggml-ork → llama.cpp), most recent on top. Each entry links to a full writeup with the actual code (commit + symbol + env-knob), method, and measured result.
-- **[Benchmark Standards & Methodology](Benchmark-Standards-and-Methodology)** — the canonical procedure every perf number must follow (same model, `llama-bench` warm, governors verified, prefill + decode, ≥2 runs) and the env knobs for A/B arms.
+The running blog of NPU experiments for the open inference stack (ork-driver → ggml-ork → llama.cpp) lives in the **ork-driver** wiki:
+
+- **[ork-driver wiki → Experiment Log](https://github.com/oRKLLM/ork-driver/wiki/Experiment-Log)** — most recent on top; each entry has a benchmark table and a full writeup (actual code, method, librkllmrt comparison, verdict).
+- **[ork-driver wiki → Benchmark Standards & Methodology](https://github.com/oRKLLM/ork-driver/wiki/Benchmark-Standards-and-Methodology)** — the canonical procedure every NPU perf number must follow.
 
 ## Investigations & Findings
 
