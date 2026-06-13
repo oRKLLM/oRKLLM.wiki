@@ -48,6 +48,8 @@ ork profile: prefill (M>1) 386 matmuls, avgM 6.0, run 859.8 us/matmul (143.30 us
 
 NPU run is **98%** of decode at ~386 µs/matmul on the reference model too — the floor is model-independent, exactly as predicted. End-to-end (standard `llama-bench`): all-NPU decode 5.03 tok/s, hybrid 9.52, CPU 9.43.
 
+**rkllm comparison (same matmul, closed runtime):** librkllmrt can't be instrumented per-matmul, but its decode of **11.71 tok/s** (`rkllm_bench`, same model) = ~86 ms/token ÷ ~197 matmuls ≈ **~440 µs effective/matmul** — same order as our 359–386 µs. The closed runtime hits the **identical submit floor**; it just trims the per-submit cost and overlaps CPU/NPU better. That confirms the floor is hardware (runtime-independent), and pins the remaining ~1.2× decode gap to per-submit latency + overlap, not to a missing trick.
+
 ## Verdict
 
 🎯 Confirmed: decode is **submit-latency-floor-bound**. The CPU has no per-op floor (small int8 GEMM in tens of µs across 8 NEON cores), so a tuned RK3588 CPU **beats** the NPU on small-model decode (26 tok/s on 0.5B). Standalone benches looked great only because they amortized the floor over one giant matmul in a tight loop — the opposite of a transformer's many small ops. This is the central finding that frames every later decode experiment ([fusion](Exp-2026-06-13-QKV-GateUp-Fusion), [task-batching](Exp-2026-06-13-Task-Batching), [activation reuse](Exp-2026-06-13-Activation-Quant-Reuse), [hybrid M-gate](Exp-2026-06-13-Hybrid-M-Gate)).

@@ -52,7 +52,7 @@ Standardized run, `llama-bench -p 512 -n 128 -r 2`, DDR 2112 / CPU 2.4 GHz, 2026
 | **Hybrid (`ORK_MINM=32`)** | **135.28 ± 0.97** | **9.52 ± 0.04** |
 | Pure CPU (`ORK_OFF=1`) | 35.49 ± 0.23 | 9.43 ± 0.18 |
 | All-NPU (`ORK_MINM=1`) | 131.42 ± 2.29 | 5.03 ± 0.15 |
-| librkllmrt (closed, same model, warm) | 184 | 11.58 |
+| **librkllmrt (closed, same model, `rkllm_bench`)** | **183.9** | **11.71** |
 
 ## Verdict
 

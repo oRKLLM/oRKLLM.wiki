@@ -70,6 +70,8 @@ ork profile: run_multicore 9653 calls | setup 114ms (3%) submit 3531ms (97%) cop
 
 Machinery (setup 11.9 µs + copy 1.1 µs = **13 µs/call, 3%**) is unchanged from the first measurement; **97% is the genuine NPU submit**. The end-to-end consequence is documented in [Hybrid M-Gate](Exp-2026-06-13-Hybrid-M-Gate) (all-NPU decode 5.03 vs CPU 9.43 tok/s).
 
+**rkllm comparison:** librkllmrt is closed and exposes no per-call breakdown, but its decode of **11.71 tok/s** on the same model implies ~1 submit/matmul at a similar floor (see [Submit-floor profiling](Exp-2026-06-12-Submit-Floor-Profiling)). Since our `run()` machinery is only 3%, the open-vs-closed decode gap is **not** in `run()` — it's in per-submit latency + CPU/NPU overlap.
+
 ## Verdict
 
 ❌ **Hypothesis refuted.** There is no fat to trim in `run()` — the machinery is already lean. The open-vs-closed gap is **not** addressable by optimizing CPU-side run() code. This redirected the effort: the real lever is *which matmuls go to the NPU at all* (decode M=1 should not) → led directly to the [Hybrid M-Gate](Exp-2026-06-13-Hybrid-M-Gate). A negative result that saved a wild-goose optimization.

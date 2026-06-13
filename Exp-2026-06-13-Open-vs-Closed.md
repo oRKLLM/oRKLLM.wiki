@@ -32,8 +32,8 @@ Standardized (`llama-bench -r 2`, DDR 2112 / CPU 2.4 GHz, 2026-06-13):
 |---|---|---|
 | ggml-ork all-NPU (`ORK_MINM=1`) | 131.42 ± 2.29 | 5.03 ± 0.15 |
 | ggml-ork hybrid (`ORK_MINM=32`, shipped) | 135.28 ± 0.97 | 9.52 ± 0.04 |
-| librkllmrt (closed, same model, warm) | **184** | **11.58** |
-| → closed vs the shipped hybrid | 1.36× | 1.22× |
+| **librkllmrt (closed, same model, `rkllm_bench`)** | **183.9** | **11.71** |
+| → closed vs the shipped hybrid | 1.36× | 1.23× |
 
 > The original llama-cli figures (prefill 46.8 / decode 4.49, "3.9× / 2.6×") were measured **before** the [Hybrid M-Gate](Exp-2026-06-13-Hybrid-M-Gate) and **before** switching to `llama-bench` (those numbers were polluted by short prompts + the lazy weight-pack — see the lesson below). The clean standardized gap is **1.36× prefill / 1.22× decode**, not 3.9× / 2.6×.
 

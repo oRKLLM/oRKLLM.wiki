@@ -30,6 +30,7 @@ Throughput to standard (Qwen3-1.7B-w8a8, `llama-bench -r 2`, DDR 2112 / CPU 2.4 
 |---|---|---|
 | hybrid (NPU prefill + CPU decode) | 135.28 ± 0.97 | 9.52 ± 0.04 |
 | pure CPU | 35.49 ± 0.23 | 9.43 ± 0.18 |
+| librkllmrt (closed, all-NPU) | 183.9 | 11.71 |
 
 Decode tok/s is ~equal (hybrid routes decode to CPU); prefill is 3.8× on the NPU. **Power is the missing axis** — see below. The thermal proxy numbers are from the earlier 0.5B sustained-load test; a standardized perf/watt needs an external meter on the reference model.
 

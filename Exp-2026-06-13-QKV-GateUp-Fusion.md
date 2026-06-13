@@ -55,6 +55,9 @@ Qwen3-1.7B-w8a8, `llama-bench` (decode-only `-p 0 -n 128` to isolate the decode 
 |---|---|---|
 | all-NPU (`ORK_MINM=1`) | 131.42 ± 2.29 | 5.03 ± 0.15 |
 | + fusion (`ORK_FUSE=1`) | 136.03 ± 1.53 | 5.10 ± 0.02 |
+| librkllmrt (closed ref, same model) | 183.9 | 11.71 |
+
+(librkllmrt has no fusion toggle — closed reference. Note: the closed runtime likely *does* fuse QKV/gate-up into single pre-packed weights at model-build, avoiding the runtime scatter that makes `ORK_FUSE` a wash here.)
 
 ## Historical result (non-standard)
 

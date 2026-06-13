@@ -46,6 +46,9 @@ Qwen3-1.7B-w8a8, `llama-bench` (`-r 2`, decode arm isolated with `-p 0 -n 128`),
 |---|---|---|
 | reuse on (default) | **131.42 ± 2.29** | 5.03 ± 0.15 |
 | reuse off (`ORK_NOREUSE=1`) | 121.70 ± 3.16 | 5.13 ± 0.01 |
+| librkllmrt (closed ref, same model) | 183.9 | 11.71 |
+
+(librkllmrt has no reuse toggle — it's the fixed closed reference; the A/B is between the two ggml-ork arms.)
 
 Micro-level (earlier): activation-quant time **−37%** (40 → 25 ms over the run).
 

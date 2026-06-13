@@ -50,6 +50,9 @@ Qwen3-1.7B-w8a8, all-NPU (`ORK_MINM=1`), DDR 2112 / CPU 2.4 GHz. The "off" arm u
 |---|---|---|
 | cache on (default) | 131.42 ± 2.29 | 5.03 ± 0.15 |
 | cache off (`ORK_NOCACHE=1`) | **`CREATE: Bad address` — fails to run** | — |
+| librkllmrt (closed ref, same model) | 183.9 | 11.71 |
+
+librkllmrt packs weights once at model-load (resident for the session) — the same strategy this experiment introduced; it never re-packs per matmul.
 
 The standardized A/B is **binary**: with weight caching the model runs; without it, re-packing every matmul reproduces the original ork `bcreate` EFAULT (`CREATE: Bad address`) and the run dies. Caching isn't an optimization here so much as a correctness prerequisite at 1.7B scale.
 
