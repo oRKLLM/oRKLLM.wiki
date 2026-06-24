@@ -4,11 +4,17 @@ Empirical results from hardware experiments on the NanoPi M5 (RK3576). Read befo
 
 > Migrated from `AGENTS.md` §9 (2026-06-11). The code these notes describe lives in `src/pool.js`, `src/cache.js`, and `src/addon/`.
 
+## 0. CPU Affinity — keep orchestration off the big cores (shipped `alpha`, 2026-06-24)
+
+oRKLLM inference runs in **forked worker processes**; the main server process only orchestrates (event loop + dashboard `/ws/metrics` polling). If that orchestration process sits on a **big core**, its frequent metric-poll wakes preempt the latency-sensitive NPU-submit thread of any co-resident NPU runtime (e.g. the open `ggml-ork`/ork-driver stack) — crushing *that* runtime's **decode ~40×** (tg 4.0 → <0.1 tok/s on RK3588) **even though oRKLLM is idle and holds no NPU handle**. It is CPU-scheduler contention, not the NPU. (Full mechanism + proof: ork-driver wiki [CPU Big-Core Contention](https://github.com/oRKLLM/ork-driver/wiki/CPU-Big-Core-Contention).)
+
+**Fix (`perf_governor.js`):** detect big.LITTLE from `cpu_capacity`, then `pinOrchestrationToLittle()` pins the server process to the little cores at startup and `pinWorkerToBig()` pins each forked inference worker (and the EAGLE draft worker) to the big cores. So oRKLLM's *own* inference still gets the big cores; only the idle orchestration yields them. No-ops on uniform-core SoCs; gated by `manage_performance`. Deploy is via `apt` on the alpha channel. Manual stopgap on an un-upgraded box: `sudo taskset -acp 0-3 $(pgrep -f server.js)`.
+
 ## 1. Speculative Decoding
 
 **Standard draft+target (separate models): no measurable speedup on a single NPU.** Implemented as `pool.generateSpeculative()` (draft generates `k` tokens serially, target verifies in one pass via `RKLLM_INFER_GET_LOGITS`). On a single NPU only one model fits at a time, so draft and target run sequentially; at comparable per-token throughput the draft+verify overhead negates any acceptance-rate gain. Speedup needs the draft to be substantially faster than the target *on the same hardware* — not the case here.
 
-**Eagle-3 IS applicable and IS implemented** (`pool.generateEagle3()` + `src/eagle.js`). Unlike standard draft+target: the draft head runs on the **Mali GPU** (separate hardware) while the target verifies on the **NPU** via `GET_LOGITS`; the two run **concurrently** — Mali is hidden inside the NPU's ~2200ms verification window. Empirically validated at **3.73× speedup** (k=8, 80% acceptance — see [NPU Parallelism and Eagle-3 Feasibility](NPU-Parallelism-and-Eagle3-Feasibility)).
+**Eagle-3 IS applicable and IS implemented** (`pool.generateEagle3()` + `src/eagle.js`). Unlike standard draft+target: the draft head runs on the **Mali GPU** (separate hardware) while the target verifies on the **NPU** via `GET_LOGITS`; the two run **concurrently** — Mali is meant to hide inside the NPU's ~2200ms verification window. **3.73× (k=8, 80% acceptance) is a feasibility *projection*** (see [NPU Parallelism and Eagle-3 Feasibility](NPU-Parallelism-and-Eagle3-Feasibility)), **not yet validated end-to-end on-board** — the implemented path was later found not to run as modeled (blocked on the real Mali draft-head cost + a hidden-state issue; see [Eagle-3 Debugging Session — 2026-06-11](Eagle3-Debugging-Session-2026-06-11)). Re-measure on real hardware before quoting the speedup.
 
 **Key IPC race (fixed):** `rkllm_abort` is asynchronous; stale tokens from the old run leak into the next listener unless code waits for `state === 2` first. Fix: `abortAndFinish()` in `pool.js` sends abort then awaits `state: 2` with a 500ms timeout.
 
