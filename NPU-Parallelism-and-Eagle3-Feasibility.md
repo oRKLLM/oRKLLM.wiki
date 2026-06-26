@@ -111,6 +111,20 @@ EAGLE-3 is the bridge between the phases:
 
 The **tier-map** (see the [`.orkpack` v2 mixed-precision tiers](Large-Model-Streaming-and-orkpack-Conversion#orkpack-v2--mixed-int8--int4-nf4-2026-06-26)) doubles as the **engine-assignment oracle**: int8 tier → NPU, int4 tier → GPU/CPU.
 
-## 8. Medusa Heads — revisit later
+## 8. Dynamic draft sizing & lookahead fallback (2026-06-26)
+
+Two refinements to the speculation loop, both riding the same batched-verify spine the rest of this page establishes (`GET_LOGITS(k) ≈ GET_LOGITS(1)`).
+
+### Dynamic draft sizing (HIGH ROI)
+
+**Acceptance rate is the master dial — so adapt the draft depth to it, online.** A fixed k is wrong on both ends: text that drafts well wants a *deeper* tree (verify is constant-time in k, so a longer accepted run is nearly free), while code/reasoning where acceptance tanks wants a *shallow* one (every rejected speculative tail is wasted full-depth compute and burned memory bandwidth). The mechanism is a per-step feedback loop: track the running acceptance rate and **grow the draft tree when the recent accept rate is high, shrink it when it drops**. This cuts the full-depth compute spent on rejected tails and reduces bandwidth contention on the rejected path.
+
+It directly mediates the **MoE batched-verify tension** (see [phase-aware scheduler §7](#7-phase-aware-multi-engine-scheduler-2026-06-26-rk3588) and the [`.orkpack` v2 tier-map](Large-Model-Streaming-and-orkpack-Conversion#orkpack-v2--mixed-int8--int4-nf4-2026-06-26)): a bigger draft → a bigger `M=k` verify batch → **more expert-swap amortization** (the dominant cost when experts stream through the 4 GiB window), BUT a **lower acceptance tail** (deep drafts reject more). The two pull in opposite directions; the feedback loop is exactly the controller that balances them per-step instead of guessing a static k.
+
+### Lookahead / Jacobi decoding (contingency)
+
+A **zero-draft-model** speculation fallback. Lookahead/Jacobi decoding generates candidate n-grams from the target model's own forward pass (no separate trained drafter), so it **saves the ~0.5–1 GB the EAGLE-3/DFlash draft head costs**. The right Plan B **if** the draft model's footprint becomes the binding constraint against the MoE backbone + experts in the 32 GB budget — not before. Tradeoff: lower acceptance than a trained drafter → smaller effective verify batches → less expert-swap amortization. But it rides the **same batched-verify spine** (`GET_LOGITS` over k candidates), so the runtime plumbing is shared with EAGLE-3. **Flag as a contingency, not the primary path** — pursue only when footprint, not acceptance, is what's binding.
+
+## 9. Medusa Heads — revisit later
 
 **TODO: evaluate as an alternative/complement to Eagle-3.** Medusa uses multiple independent heads on the target's `GET_LAST_HIDDEN_LAYER` output (no recurrent transformer): simpler to train, all heads run in one Vulkan dispatch on Mali, each predicts a different future position (token tree, not chain) for potentially higher acceptance via tree sampling. Uses the same `RKLLM_INPUT_TOKEN` + `keep_history` infra already wired. Deferred until Eagle-3 end-to-end is validated.

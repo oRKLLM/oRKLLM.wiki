@@ -35,6 +35,21 @@ The saved cache is a clean prefill snapshot (first token after load is the first
 
 **Endpoints:** `POST /api/admin/prefill-cache {prompt, savePath}` → `{firstToken, savedPath}`; `POST /api/admin/infer-with-cache {prompt, loadCachePath?, saveCachePath?, maxTokens?}` → `{text, perf}` (test/debug; accepts empty `prompt` when `loadCachePath` set).
 
+## 2a. Radix prefix caching & paged KV — runtime/server level (2026-06-26)
+
+`prefillAndCache` (§2) warms a *single, fixed* system prompt. Agentic and coding loops need more: a **shared, multi-turn** prefix (system prompt + tool definitions + conversation history) that should stay hot across requests instead of being re-prefilled every turn. Two server-level mechanisms attack this; both manage **RAM**, not NPU IOVA (attention-over-KV runs on CPU/GPU, not the NPU), so they are orthogonal to the 4 GiB window.
+
+### Radix-tree prefix caching (HIGH ROI for agentic/coding)
+
+Keep the shared system-prompt / tool-definition / conversation-history KV **hot and resident across turns**, keyed by token prefix in a radix tree (à la SGLang RadixAttention / vLLM prefix caching). Multi-turn agentic loops then **re-prefill only the divergent suffix**, not the shared prefix every request — the dominant prefill waste in tool-calling and coding sessions where the prefix is large and stable.
+
+- **Attacks PREFILL waste.** Orthogonal to **PolarQuant**, which shrinks KV *size* (§ TurboQuant/PolarQuant KV work), and to **EAGLE-3**, which speeds *decode*. Composes with both: compressed KV → **more prefixes stay resident** in the same RAM budget.
+- **Caveat — eviction policy required.** Cached prefix KV stays resident and **competes for the 32 GB UMA** against the model backbone, experts, and live KV. Needs an LRU/LFU eviction (the radix tree's leaf-age is the natural signal) so a long-lived agent session doesn't starve the resident model.
+
+### Paged KV cache (PagedAttention)
+
+vLLM-style **paged KV in RAM**: the KV cache is allocated in fixed-size pages rather than one contiguous per-sequence block. Since attention-over-KV runs on CPU/GPU (not the NPU IOVA), this is pure **RAM management** — it **eliminates long-context KV fragmentation** and lets sequences share physical pages. It is the **substrate the radix prefix tree is built on**: the prefix tree references shared pages, copy-on-write on divergence. Pair it with the prefix cache above — paged allocation first, radix sharing on top.
+
 ## 3. FP8 KV Cache — not supported
 
 RK3576 NPU has no FP8 hardware (FP8 needs tensor cores present only on H100/Ada-class data-centre GPUs); it operates at INT8/INT16/FP16. `RKLLMParam` exposes no KV-cache dtype field, and a `strings` scan of `librkllmrt-aarch64-v1.2.3.so` finds no `fp8`/`kv_quant`/`cache_quant`. INT8 KV quantisation is also absent from the API.
