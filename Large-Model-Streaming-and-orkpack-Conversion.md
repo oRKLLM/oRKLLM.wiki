@@ -47,6 +47,15 @@ Conventionally the cache lives next to the model: `<model>.gguf` → `<model>.or
 
 The mixed path lands **within 0.41 PPL of native Q4_K_M at ~58 % storage**. This validates the thesis: **fp16 source + GGUF as allocation-oracle-only (never re-quant its bytes)** beats re-quantizing already-quantized bytes (double-quant) by a wide margin.
 
+## `.orkpack` v2 — routed MoE experts (M1a, 2026-06-26)
+
+The mixed `.orkpack` now captures **routed sparse-MoE `_exps` (`MUL_MAT_ID`) tensors**, not just the dense backbone. Previously a convert run persisted backbone + router + the dense shared expert but **zero** routed experts, so a streamed MoE re-did the dequant→quant→tile of every expert on every layer cycle. (ggml-ork board branch `feature/mixed-orkpack-v2`, commit `c89cf8654`; + ork-driver `6b0d568`.)
+
+- Each routed expert is persisted under a **synthetic per-expert key `<name>#<e>`**. At convert, the path persists **all `n_expert` slices** via `ork_orkpack_tier` (int8/int4 per source type); at load it does `ork_mm_load_i8` / `ork_mm_load_i4a8` — a plain DMA copy, **no dequant + repack**.
+- **Validated on LFM2.5-8B-A1B:** `2112` `_exps` entries (264 × 8) vs **0** before; reload-from-disk output is **bit-identical** to a CPU int8 reference.
+
+> ★ **The IOVA reality this exposed.** Running the *real* experts on the NPU walks straight into the **4 GiB IOMMU cap**: an 8B MoE's int8 experts exceed 4 GiB, and the run hits `compute status -1` once **~1900 distinct experts** accumulate resident. So **resident-all-experts is impossible beyond a tiny model** — which is exactly *why* the MoE path must be streamed/partitioned rather than resident. This is the same 4 GiB-window story as the dense backbone (see [the constraint](#the-constraint-one-sentence) and [fit-by-partition](#fit-by-partition-memory-model-uma)): the runtime needs a **hot-expert cache for decode** + **tile-streaming for prefill**, not a flat resident set. The decode hot-cache sizing is worked out on the [NPU Parallelism page §7](NPU-Parallelism-and-Eagle3-Feasibility#7-phase-aware-multi-engine-scheduler-2026-06-26-rk3588).
+
 ## User-facing conversion flow (Models page)
 
 The Models page surfaces each `.gguf`'s conversion state (field `orkConversion` on `/v1/models`, reflecting filesystem state only):

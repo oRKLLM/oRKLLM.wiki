@@ -111,6 +111,28 @@ EAGLE-3 is the bridge between the phases:
 
 The **tier-map** (see the [`.orkpack` v2 mixed-precision tiers](Large-Model-Streaming-and-orkpack-Conversion#orkpack-v2--mixed-int8--int4-nf4-2026-06-26)) doubles as the **engine-assignment oracle**: int8 tier → NPU, int4 tier → GPU/CPU.
 
+### MoE decode hot-expert cache — routing skew makes it viable (M3, 2026-06-26)
+
+The decode partition above has a sharper form for **sparse-MoE** models: experts can't all be NPU-resident (an 8B MoE's int8 experts already blow the 4 GiB cap — see [the orkpack MoE-expert persist result](Large-Model-Streaming-and-orkpack-Conversion#orkpack-v2--routed-moe-experts-m1a-2026-06-26)), so the question is *which* experts to keep resident. Profiling the routing answers it.
+
+**Routing is skewed, and the skew is precision-invariant** (profiled on the UD-Q4 GGUF via instrumented `llama.cpp`; the router gate stays high-precision in UD/k-quants, so the routing distribution doesn't move with weight precision). Both target candidates skew heavily, and **skew rises with layer depth**:
+
+| Model | Routing Gini |
+|---|---|
+| LFM2-8B-A1B | 0.44 |
+| **Qwen3.6-35B-A3B** (target) | **0.65** |
+
+Hot-cache hit-rate vs cache size — Qwen3.6-35B-A3B, top-K experts per layer, per-expert int8 = **3.15 MB**:
+
+| Cache (top-K / 256 per layer) | Resident size | Decode lookups NPU-resident |
+|---|---|---|
+| 10 % (≈26) | 3.3 GB | **48 %** |
+| 20 % | 6.4 GB | 67 % |
+| 30 % | 9.7 GB | 79 % |
+| 50 % | 16 GB | 92 % |
+
+**Verdict — the decode partition is VIABLE.** A **~3–3.5 GB hot cache (≈26–28 / 256 experts per layer)** keeps **~50 % of decode expert lookups NPU-resident** alongside the pinned backbone, all inside the 4 GiB window; the cold ~50 % routes to CPU/GPU per the additive-bandwidth split above. Policy is **per-layer top-K** (skew differs per layer). Pushing past 50 % resident needs **streaming the cold tail** rather than a bigger cache. This is the concrete sizing for the **decode half of the saturation scheduler**.
+
 ## 8. Dynamic draft sizing & lookahead fallback (2026-06-26)
 
 Two refinements to the speculation loop, both riding the same batched-verify spine the rest of this page establishes (`GET_LOGITS(k) ≈ GET_LOGITS(1)`).
