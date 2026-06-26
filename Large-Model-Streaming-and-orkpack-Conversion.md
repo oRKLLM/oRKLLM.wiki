@@ -4,7 +4,9 @@ How oRKLLM runs GGUF models **larger than the NPU's 4 GiB address window** on th
 
 ## The constraint (one sentence)
 
-The RK3588 NPU's IOMMU (`rk_iommu`, 32-bit) can map only **~4 GiB at once** — a hardware limit, proven with `tools/dma_probe.c` (fails at exactly 4.23 GB). So a 13.5 GB int4 27B or 9 GB int8 9B **cannot be kept NPU-resident**; weights must be **streamed** through the window, and `librkllmrt` does the same (model in CPU RAM, layers DMA'd through per step — which is why its decode is bandwidth-bound).
+The RK3588 NPU's IOMMU (`rk_iommu`, 32-bit) can map only **~4 GiB at once** — a hardware limit, proven with `tools/dma_probe.c` (fails at exactly 4.23 GB). So a 13.5 GB int4 27B or 9 GB int8 9B **cannot be kept NPU-resident**; the NPU's slice of the weights must be **streamed** through the window, and `librkllmrt` does the same (model in CPU RAM, layers DMA'd through per step — which is why its decode is bandwidth-bound).
+
+> The 4 GiB cap is the **NPU's** partition of the 32 GB UMA, not a model-size ceiling for the whole board — int4 weight bulk lives resident in CPU/GPU RAM with no IOVA cap. See [Fit-by-partition memory model](#fit-by-partition-memory-model-uma) below; streaming is the fallback for what genuinely overflows the partition budget, and (per the [corrected economics](#streaming-economics--corrected-2026-06-26)) it is bandwidth-walled only at decode.
 
 ## How ggml-ork handles it
 
@@ -20,6 +22,30 @@ Streaming alone still re-does dequant→quant→tile every time a layer cycles i
 - **Measured:** a forced-streaming 1.7B reloads from `.orkpack` **5.2× faster** (160 s convert → 31 s reload) with byte-identical output.
 
 Conventionally the cache lives next to the model: `<model>.gguf` → `<model>.orkpack` (+ a transient `<model>.orkpack.json` for in-progress state).
+
+## `.orkpack` v2 — mixed int8 / int4-NF4 (2026-06-26)
+
+`.orkpack` is now **per-tensor mixed-precision**, carrying each tensor's tier in the existing `dtype` index field (`1` = int8, `4` = int4) — so **v1 files still load unchanged**. The load path dispatches on `dtype`: int4 tiers were packed via `ork_mm_pack_i4a8` + `ork_w_dump_i4a8`, int8 via `ork_w_dump`. Validated on **Qwen3.5-0.8B-Q8**: an int8 pack of **108.3 MB** shrinks to **99.1 MB** with the FFN tiers dropped to int4, **output identical** on a deterministic prompt. (ggml-ork board branch `feature/mixed-orkpack-v2`.)
+
+**Tier control** — three layered selectors, applied in this order:
+
+- `ORK_ORKPACK_TIERMAP=<file>` — an explicit `name → tier` map (emitted by `gguf_tier_map --emit-map`). Overrides source-type, so an **fp16 source can inherit a `Q4_K_M`'s int4/int8 split** (use the GGUF only as an allocation oracle, never re-quant its bytes).
+- `ORK_IMATRIX=<file>` — loads a **GGUF imatrix** → per-input-channel importance → routes int4 tiers through `ork_mm_pack_i4a8_im` (importance-weighted int4).
+- **tier-from-source** (default) — `ggml_type → bits → tier`.
+
+**Chain-persist completeness fix:** `ork_resolve_weight_i8` is now shared by the chain and non-chain paths, so a convert run captures **all** matmul weights (was **47 → 57** tensors on Qwen3.5-0.8B — the chained matmuls had been skipped by persist).
+
+### PPL result (wikitext-2, Qwen3-1.7B)
+
+| Config | PPL |
+|---|---|
+| Q4_K_M (native) | 10.92 |
+| **fp16-values + Q4_K_M-allocation + imatrix + NF4** | **11.33** |
+| all-int8 | 11.19 |
+| double-quant | 12.48 |
+| UD-Q4_K_XL | 17.91 |
+
+The mixed path lands **within 0.41 PPL of native Q4_K_M at ~58 % storage**. This validates the thesis: **fp16 source + GGUF as allocation-oracle-only (never re-quant its bytes)** beats re-quantizing already-quantized bytes (double-quant) by a wide margin.
 
 ## User-facing conversion flow (Models page)
 
@@ -38,6 +64,22 @@ Conversion is a one-time, off-hot-path cost, so it's scheduled rather than block
 - **One model at a time.** Conversions run **serially** — the NPU is single-stream and a conversion saturates it; concurrency would thrash. A single worker drains the queue.
 - **Idle-driven + preemptible.** Convert during idle; if the user **Loads** an unconverted (or mid-conversion) model, promote that conversion to the foreground so the load completes (slower) rather than waiting on the idle scheduler.
 - **Progress + atomicity.** Write to `.tmp` and rename on completion so a crash never leaves a half-file that reads as `done`; surface progress via the chip/bar.
+
+## Streaming economics — corrected (2026-06-26)
+
+> **This supersedes any earlier "~1.06 GB/s fill wall" note.** That number was an artifact of the **zero-copy `0x401`** path (write-combine, uncached). The real **cacheable `0x403`** weight-tile fill runs at **~10 GB/s**.
+
+- A pre-tiled int8 fill of a **14B slice is ~7 ms**.
+- A **direct int4 → int8 inflate** (skipping the f32 round-trip) is **2.2–5× faster** than the old dequant→quant→tile path and **bit-identical**.
+- **Per-slice streaming prep hides behind compute only at large M** (prefill) — the crossover is **~M = 64**. At decode (M = 1) the prep does **not** hide; streaming stays bandwidth-walled for decode, which is why decode runs on a resident draft, not the streamed model.
+
+## Fit-by-partition memory model (UMA)
+
+The 4 GiB IOVA cap is best understood as **one partition of the 32 GB UMA**, not a hard model-size ceiling:
+
+- The **NPU runs int8**, so a resident w4a8 weight occupies the `dma_buf` as **int8** — the int4 win is in the **source bytes and the CPU/GPU copies**, not in NPU residency.
+- A **~35B mixed model (~20 GB)** can be kept **resident across engines**: NPU **≤ 4 GB int8-tier** (carved from the 32 GB) + CPU/GPU **~28 GB** (int4 bulk native zero-copy from RAM — no IOVA cap, no write-combine penalty — plus int8 overflow) + KV cache.
+- **Streaming is the fallback**, not the primary path: it is bandwidth-walled for decode, so prefer fit-by-partition residency and reserve streaming for slices that genuinely exceed the partition budget.
 
 ## Knobs
 

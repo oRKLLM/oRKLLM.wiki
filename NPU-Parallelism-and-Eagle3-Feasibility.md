@@ -81,6 +81,36 @@ Loop: `GET_LAST_HIDDEN_LAYER(prompt)` → draft `[d0..dk]` → **(concurrent)** 
 
 **Why 445M:** untied LM head `nn.Linear(2048, 151936)` = 311M; 2-layer SwiGLU body (intermediate 8192) = 134M. fp32 ~1.78GB, bf16 release ~891MB, w4a16 ~222MB on disk.
 
-## 7. Medusa Heads — revisit later
+## 7. Phase-aware multi-engine scheduler (2026-06-26, RK3588)
+
+The saturation endgame splits on a single axis — **what bounds the current phase** — because the right engine assignment is opposite for the two phases. Hardware-validated reasoning on RK3588 (`10.3.0.236`):
+
+### Prefill = compute-bound → NPU-centric
+
+Prefill is a large-M matmul batch and the NPU's int8 throughput (**~6 TOPS**) dwarfs CPU NEON and Mali int8. Crucially, **partitioning the matmul across slower engines STARVES the NPU**: a layer's latency is `max(engine_time)` across the engines you split it onto, so the slowest engine sets the pace and the NPU sits idle. Therefore:
+
+- **The NPU does the matmul.**
+- **CPU/GPU FEED it** — prefetch + int4→int8 inflate the next slices, and run the non-matmul ops (softmax, RoPE, norm) so they don't block the NPU.
+
+### Decode = bandwidth-bound → partition for additive bandwidth
+
+Decode (M = 1) is memory-bound, so the win is **three concurrent memory paths** (NPU + GPU + CPU) summing their bandwidth:
+
+- **int4 weights → GPU/CPU** — native int4, **zero-copy from RAM** (no IOVA cap, no write-combine penalty).
+- **int8 weights → NPU** — resident in the `dma_buf`.
+- Only **tiny activations cross engines**; the weights stay put.
+- Upside is **Amdahl-limited to ~1.5–2×** by the serial intra-layer dependency chain (you can't overlap a layer with itself).
+
+### Speculation unifies the two
+
+EAGLE-3 is the bridge between the phases:
+
+- **Verify** is an M = k batch → **compute-bound → NPU-centric** (`run_chain` + `run_stream`).
+- **Draft** (M = 1) → **GPU**.
+- Running **verify-on-NPU ∥ draft-on-GPU** converts the bandwidth-bound decode loop into a **compute-bound verification** — exactly what the NPU is best at — with cross-engine concurrency that **avoids the intra-layer starvation** the prefill partition would suffer.
+
+The **tier-map** (see the [`.orkpack` v2 mixed-precision tiers](Large-Model-Streaming-and-orkpack-Conversion#orkpack-v2--mixed-int8--int4-nf4-2026-06-26)) doubles as the **engine-assignment oracle**: int8 tier → NPU, int4 tier → GPU/CPU.
+
+## 8. Medusa Heads — revisit later
 
 **TODO: evaluate as an alternative/complement to Eagle-3.** Medusa uses multiple independent heads on the target's `GET_LAST_HIDDEN_LAYER` output (no recurrent transformer): simpler to train, all heads run in one Vulkan dispatch on Mali, each predicts a different future position (token tree, not chain) for potentially higher acceptance via tree sampling. Uses the same `RKLLM_INPUT_TOKEN` + `keep_history` infra already wired. Deferred until Eagle-3 end-to-end is validated.

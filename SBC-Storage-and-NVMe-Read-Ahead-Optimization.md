@@ -75,3 +75,21 @@ To ensure that storage pipeline execution is not throttled elsewhere, the follow
    cat /sys/block/nvme0n1/queue/scheduler
    # Output should confirm [none] is active: [none] mq-deadline kyber
    ```
+
+---
+
+## 5. mmap vs. Disk for `.orkpack` Loading (2026-06-26, RK3588 `10.3.0.236`)
+
+Measured through the actual `dma_buf` fill path (not synthetic `dd`), comparing how a `.orkpack` weight load behaves depending on whether its pages are already in the page cache:
+
+| Source state | Fill speed (relative) | Notes |
+|---|---|---|
+| **mmap-warm** (page cache hot) | **== RAM (within 0.5 %)** | page cache **fully hides** the disk |
+| **cold-disk, mmap** | ~1.4× slower | kernel mmap read-ahead pipelines the faults |
+| **cold-disk, blocking `pread`** | ~2.2× slower | serial, no read-ahead overlap |
+| NVMe cold-read ceiling (through the fill path) | **~0.5 GB/s** | the cold-page bottleneck |
+
+**Implications:**
+
+- **If the model fits in RAM, mmap-lazy-load from an on-disk `.orkpack` is free after the first pass** — warm pages are indistinguishable from a RAM-resident buffer. Disk only bites when the model **exceeds RAM** and the page is **cold**.
+- The **`dma_buf` fill itself is fast (~10 GB/s) only when the buffer is cacheable (`0x403`)**. The **zero-copy `0x401`** path (write-combine, uncached) is the slow ~1 GB/s one — this is the same artifact corrected in the [streaming-economics note](Large-Model-Streaming-and-orkpack-Conversion#streaming-economics--corrected-2026-06-26); do not attribute the slow number to disk.
