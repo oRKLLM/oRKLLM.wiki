@@ -56,6 +56,59 @@ The mixed `.orkpack` now captures **routed sparse-MoE `_exps` (`MUL_MAT_ID`) ten
 
 > ★ **The IOVA reality this exposed.** Running the *real* experts on the NPU walks straight into the **4 GiB IOMMU cap**: an 8B MoE's int8 experts exceed 4 GiB, and the run hits `compute status -1` once **~1900 distinct experts** accumulate resident. So **resident-all-experts is impossible beyond a tiny model** — which is exactly *why* the MoE path must be streamed/partitioned rather than resident. This is the same 4 GiB-window story as the dense backbone (see [the constraint](#the-constraint-one-sentence) and [fit-by-partition](#fit-by-partition-memory-model-uma)): the runtime needs a **hot-expert cache for decode** + **tile-streaming for prefill**, not a flat resident set. The decode hot-cache sizing is worked out on the [NPU Parallelism page §7](NPU-Parallelism-and-Eagle3-Feasibility#7-phase-aware-multi-engine-scheduler-2026-06-26-rk3588).
 
+## `.orkpack` v3 — derived path, one scheme per model type, and the GGUF recipe that matters (2026-08-19)
+
+Three changes to how a pack is named, what goes in it, and — the big one — **how the source GGUF should be
+quantized**. (Backend detail: fork `llama.cpp-rockchip` `diverged-history` `58f52c75f`, ork-driver `f968b56`.)
+
+### The path is DERIVED — no env var
+`ORK_PERSIST` is **removed and now aborts with guidance**. The `.orkpack` path is derived from the loaded
+model as `<model-dir>/<model-basename>.orkpack`; if it is absent it is **built once** and reused. The fork's
+loader publishes the resolved path internally, and the backend falls back to deriving it from the command line,
+so *every* entry point (llama-cli/-bench/-server, `ork_bench`, `ork_ppl`) behaves the same with **zero
+configuration**. `ORK_ORKPACK_PATH` remains as a **development override only** (e.g. pointing several GGUFs at
+one pack). Practical consequence for the Models page: a converted model is simply `model.gguf` +
+`model.orkpack` side by side — no bookkeeping.
+
+### One model type ⇒ one pack scheme
+For a routed-MoE model the expert tier is now **int4 with the NF4 codebook chosen by MODEL TYPE**, not by the
+source tensor's bit-width. Previously NF4 was only selected for f16+ sources, so a pack built from an
+already-quantized GGUF silently fell back to uniform int4 — which measures **1.4× slower in the M=1 kernel**
+(90 vs 65 µs/expert) and is no more accurate. Re-quantizing NF4 from an already-Q4_K GGUF costs only **+0.6 %
+PPL**, so the zero-config derived pack needs **no f16 source** to be good.
+
+> ★ **This vindicates the IOVA conclusion on this page.** Resident-all-experts is impossible past a tiny MoE, so
+> the shipped answer is **experts computed on the CPU** from NF4 pack bytes (batched NEON GEMM) with
+> attention/dense int8 on the NPU: **prefill 36.9 vs 23.3 t/s native = 1.59×** on Qwen3.6-35B-A3B. Not a
+> hot-expert NPU cache — the CPU *is* the expert engine, and the pack is what makes it fast.
+
+### ★ The GGUF quantize recipe is the single biggest lever — bigger than any kernel work
+Attention precision in the **source GGUF** trades prefill against decode, because the backend **declines any
+sub-5-bit source** for the NPU (`sbits < 5.0` — re-quantizing q4→int8 is lossy double-quant). Below 5 bits the
+NPU never sees attention at all and the prefill path is lost:
+
+| attention precision in the GGUF | prefill t/s | decode t/s |
+|---|---|---|
+| f16 (16 b) | 38.4 | 5.26 |
+| **q8_0 (8 b) — balanced optimum** | **36.9** | **6.59** |
+| Q4_K (4.5 b — NPU declines it) | 26.8 | 7.42 |
+
+Recommended conversion for a GDN-MoE (Qwen3.5+/3.6) model:
+
+```
+llama-quantize --tensor-type attn=q8_0 --tensor-type shexp=q8_0 <f16.gguf> <out.gguf> Q4_K_M
+```
+
+Moving attention f16 → q8_0 was worth **+25 % decode** at ~4 % prefill cost — a *file* property, no code.
+Expert precision in the GGUF is irrelevant (experts come from the pack).
+
+- ⬜ **Open candidate: add `--tensor-type ssm=q8_0`.** The Q4_K **`ssm_*` (GDN) projections** are the largest
+  CPU-backend item at prefill — **1132 ms / 31 %, n=78 ≈ 4 projections × 18 GDN layers** — and they are declined
+  purely for being sub-5-bit while the NPU sits at ~11.6 % utilisation. Verify the `ssm` pattern actually matches
+  `ssm_in/ssm_out/ssm_beta/ssm_alpha` in the quantize log. A code-free speed probe that avoids the requantize is
+  tracked on the [fork roadmap §4c](https://github.com/oRKLLM/llama.cpp-rockchip/wiki/SBC-Performance-Optimization-Roadmap);
+  if it wins, this recipe line is the durable fix.
+
 ## User-facing conversion flow (Models page)
 
 The Models page surfaces each `.gguf`'s conversion state (field `orkConversion` on `/v1/models`, reflecting filesystem state only):
@@ -92,7 +145,7 @@ The 4 GiB IOVA cap is best understood as **one partition of the 32 GB UMA**, not
 
 ## Knobs
 
-`ORK_PERSIST=<path>` (read if present, else build) · `ORK_WCACHE_BUDGET_MB` (default 3072) · `ORK_EVICT_SRC=1` (evict source GGUF pages as packed — cuts convert peak RAM ~30 GB → ~6 GB) · always `--no-repack` (keeps weights host so the NPU offload fires). Decode stays on the draft; the streamed model is verify/prefill-only.
+`.orkpack` path is **derived from the model** — no env var (`ORK_PERSIST` is **retired and aborts**; `ORK_ORKPACK_PATH=<file>` is a development override only) · `ORK_WCACHE_BUDGET_MB` (default 3072) · `ORK_EVICT_SRC=1` (evict source GGUF pages as packed — cuts convert peak RAM ~30 GB → ~6 GB) · always `--no-repack` (keeps weights host so the NPU offload fires). Decode stays on the draft; the streamed model is verify/prefill-only.
 
 ## Status
 
