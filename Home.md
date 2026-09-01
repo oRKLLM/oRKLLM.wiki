@@ -13,7 +13,7 @@ The running blog of NPU experiments for the open inference stack (ork-driver →
 
 ## Investigations & Findings
 
-- **[Large-Model Streaming & `.orkpack` Conversion](Large-Model-Streaming-and-orkpack-Conversion)** — running GGUF models larger than the NPU's 4 GiB address window (budgeted-LRU streaming), the `.orkpack` self-populating conversion cache (GGUF → NPU-native, 5.2× faster reload), the Models-page conversion UI, and the startup conversion-scheduler design (enqueue-unconverted, serial, idle/preempt).
+- **[Large-Model Streaming & `.orkpack` Conversion](Large-Model-Streaming-and-orkpack-Conversion)** — **quantization tiers measured (2026-09-01: int8 PPL 23.59 / mixed 30.21 / int4 38.79, mixed buys 22% quality for 6.8% size at no throughput cost)**, running GGUF models larger than the NPU's 4 GiB address window (budgeted-LRU streaming), the `.orkpack` self-populating conversion cache (GGUF → NPU-native, 5.2× faster reload), the Models-page conversion UI, and the startup conversion-scheduler design (enqueue-unconverted, serial, idle/preempt).
 - **[NPU Inference Optimization](NPU-Inference-Optimization)** — speculative decoding, `prefillAndCache`, FP8 KV cache verdict, the reverse-engineered `.rkllmcache` format.
 - **[NPU Parallelism and Eagle-3 Feasibility](NPU-Parallelism-and-Eagle3-Feasibility)** — NPU core count, parallel inference, `GET_LOGITS` constant-time scaling, Eagle-3 feasibility verdict and implementation.
 - **[Eagle-3 Debugging Session — 2026-06-11](Eagle3-Debugging-Session-2026-06-11)** — why Eagle-3 hung forever on the NPU and never used the GPU; four root-cause bugs (safetensors parser, FINISH-state hang, IPC serialization, embd mismatch), plus the 1.7B run (v1 draft ≈ 0%, verify segfault) and worker-crash hardening.

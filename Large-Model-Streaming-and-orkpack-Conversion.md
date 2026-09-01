@@ -109,6 +109,43 @@ Expert precision in the GGUF is irrelevant (experts come from the pack).
   tracked on the [fork roadmap §4c](https://github.com/oRKLLM/llama.cpp-rockchip/wiki/SBC-Performance-Optimization-Roadmap);
   if it wins, this recipe line is the durable fix.
 
+## Quantization tiers measured — throughput and perplexity (2026-09-01)
+
+All three tiers built from ONE source (`Qwen3-1.7B-UD-Q4_K_XL.gguf`) on one runtime (`b10739-ork`,
+ork-driver 1.0.105), RK3588 / kernel `#59`. Perplexity: `ork_ppl`, `wiki_sub.txt`, `window=512
+ubatch=512 maxwin=16`, `GGML_DISABLE_VULKAN=1`, identical for every tier. Throughput: warm, same shape.
+
+| tier | pack | NPU-resident | perplexity | prefill |
+|---|---|---|---|---|
+| **int8** | 1584.2 MiB | 1.16 GiB, 70 weights | **23.59** | ~10.5 tok/s |
+| **mixed** | 986.8 MiB | 2.29 GiB, 196 weights | 30.21 | ~69 tok/s |
+| **int4** | 923.8 MiB | 2.24 GiB, 196 weights | 38.79 | ~69 tok/s |
+
+**Mixed precision earns its keep.** 63 MiB — 6.8% more pack — buys **22% lower perplexity** than int4 at
+no measurable throughput cost (69.4 vs 68.9 tok/s). The promotion is qerr-ranked and picked exactly the
+11 worst-qerr weights, all `ffn_down`; the budget arithmetic corroborates it independently, since
+`ffn_down` is 6144x2048 so `K*N/2` is 6 MiB each and 5x6 = the 30 MiB reported at a 32 MiB budget.
+
+**int8 is the accuracy winner but pays for it twice** — 1.7x the disk and ~6.6x the prefill time. Its
+residency explains the speed: only **70** weights pack against int4's **196** (1.16 GiB vs 2.24), so much
+less of the model is on the accelerator. That is a residency story, not a slower kernel.
+
+Practical read: **mixed is the default worth having** — near-int4 size and speed, a third of the way to
+int8 on quality. Choose int8 only when accuracy dominates and the prefill penalty is acceptable.
+
+### Two things this measurement had to survive
+
+**int8 perplexity was unmeasurable until `b10729-ork`.** It returned `PPL = 151936.0000` — exactly
+`ln(n_vocab)`, the max-entropy score — while the same pack generated perfectly coherent text. Root cause
+was in `ggml_backend_ork_preload()`: the pack persists fused weights under `"<first-member>#grp<ng>x<Ntot>"`
+and preload was filling that key with the **per-tensor** geometry, so the op path got a weight of the wrong
+shape (`ork-driver#4`). Fixed upstream with a shape check that turns a mismatch into a cache miss.
+
+**The numbers are stable across runtimes.** Re-measured on `b10739-ork` after that fix, int4 and mixed
+reproduced their earlier `b10701-ork` values to four decimals (38.7938 and 30.2086). Only int8 moved. So
+the fused-preload fix touched int8 alone, and comparing an int8 number from one runtime against int4/mixed
+from another — which both this page's earlier draft and upstream's report did — happened to be safe.
+
 ## User-facing conversion flow (Models page)
 
 The Models page surfaces each `.gguf`'s conversion state (field `orkConversion` on `/v1/models`, reflecting filesystem state only):
