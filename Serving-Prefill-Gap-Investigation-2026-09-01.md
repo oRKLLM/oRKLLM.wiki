@@ -1,11 +1,14 @@
-# Serving Prefill Gap — oRKLLM is ~4× slower than the same addon call (2026-09-01)
+# Serving Prefill Gap — oRKLLM vs the same addon call (2026-09-01)
 
-**Verdict: open, with one hypothesis left.** On identical hardware, pack and runtime, a warm 519-token
-prefill measures **~240 tok/s** when the oRKLLM addon is driven from a plain `node` process and
-**~55–62 tok/s** when the same request goes through the running oRKLLM service. Everything outside our
-own request path has been excluded by measurement. What remains untested is the difference between a
-plain `node` process calling the addon and the `fork()`ed `worker.js` driven over IPC from the Fastify
-parent.
+**Verdict: partially solved — two causes found and fixed, ~3.2× still unexplained.**
+
+Served prefill went **25.5 → 78.3 tok/s (3.1×)** across this investigation, from two fixes: an
+unconditional `llama_context_params.embeddings`, and a big-core classification that pinned inference
+workers to half the big cluster. A warm 519-token prefill now measures **~251 tok/s** driving the addon
+from a plain `node` process on the same four cores and **~71–80 tok/s** through the running service, so
+roughly **3.2× remains**. Every environment-level hypothesis has been excluded by measurement; what is
+still untested is the difference between a plain `node` process calling the addon and the `fork()`ed
+`worker.js` driven over IPC from the Fastify parent.
 
 Board: Radxa ROCK 5B (RK3588, 32 GB), kernel `6.1.115-vendor-rk35xx-fence #59`.
 Model: `Qwen3-1.7B-UD-Q4_K_XL.gguf` → int4 `.orkpack` (196 weights, 923.8 MiB, 2.24–2.35 GiB resident).
@@ -31,7 +34,40 @@ The repeat lands on the opener, so it is the flag and not first-touch cost. Only
 option defaulting false, resolved from the model's `speculative_mode` and part of the slot-reuse key
 (`oRKLLM@d41e3e0`). Served prefill went 25.5 → 68.9 tok/s on `b10701-ork`.
 
-That accounted for ~2.7× of the gap. The remaining ~4× is what this page is about.
+That accounted for ~2.7× of the gap.
+
+## Second fix: inference workers were pinned to half the big cluster
+
+`perf_governor.js:detectCoreSets()` classified a core as big when `cpu_capacity === max`. RK3588's four
+A76s sit in **two clusters at slightly different clocks**, so exact equality selected only the top tier:
+
+```
+cpu0-3  405   A55 @ 1.80 GHz
+cpu4-5  1003  A76 @ 2.304 GHz   <- classified as little
+cpu6-7  1024  A76 @ 2.352 GHz   <- the only "big" cores
+```
+
+Every worker therefore ran on **2 cores while asking for 4 threads** (`n_threads_batch = 4`). Measured on
+a 512-token prefill, same pack, warm, same shape:
+
+```
+pinned 6,7   (what it chose)     176.3 / 176.9 tok/s
+pinned 4-7   (the real cluster)  251.6 / 250.9 tok/s
+unrestricted 0-7                 237.8 / 237.0 tok/s
+```
+
+1.42x lost to the mis-pin — and note `4-7` beats unrestricted, so the pinning idea was sound and only the
+classification was wrong. `splitCoreSets()` now splits on the largest **relative** capacity gap
+(405 -> 1003 is 2.48x; 1003 -> 1024 is 1.02x), with a `MIN_TIER_RATIO` floor so a same-cluster clock skew
+is not mistaken for a boundary and a uniform SoC still no-ops (`oRKLLM@73650ab`, 6 unit tests). Deployed
+in `alpha.52`: the worker's affinity went `6,7` -> `4-7` and served prefill went 57.0 -> 78.3 tok/s.
+
+The asymmetry itself may be a kernel/DTB problem rather than silicon binning — both big-cluster OPP tables
+are described identically in the device tree (2304/2352/**2400** MHz) yet neither cluster reaches 2400 and
+they are capped differently. Filed as `ork-driver#6`; not blocking, since the gap-based split is correct
+either way.
+
+The remaining ~3.2x is what the rest of this page is about.
 
 ## Exclusion table
 
@@ -46,7 +82,8 @@ All rows: same pack, same runtime, warm, 512/519-token prefill.
 | Decode on a fresh thread (`Run()` spawns one per request) | fresh 223.8 / 223.7 vs creating-thread 233.9, control 234.4 | ~4%, not the cause |
 | Node hosting (V8/libuv in-process) | node + shipped addon, warm: **237.3 / 237.0** | excluded |
 | Model reload per request | 1 × `Slot 0: loaded`, 0 unloads, 1 × `full model resident` across a 7-request run | excluded |
-| CPU contention with the service | llama-bench 261.3 with the service running vs 253.2 with it stopped | excluded |
+| ~~CPU contention with the service~~ | **WAS A REAL CAUSE — see the affinity fix above.** The original test (llama-bench 261.3 with the service running vs 253.2 stopped) was valid only for an *external* process, which runs unrestricted. It said nothing about the confined worker, pinned to 2 cores. | **corrected** |
+| CPU affinity of the worker | worker had `6,7`; a probe pinned there gives 176.3 vs 251.6 on `4-7` | **cause, fixed** |
 | Shape re-warm (see below) | six **identical** 519-token requests: 42.6, 55.1, 60.4, 56.4, 61.5, 57.0 — no convergence | excluded |
 | Batch construction in `Run()` | `batch_build=0.02 ms` vs `llama_decode=2153 ms` | excluded |
 
@@ -101,11 +138,18 @@ construction plus `llama_decode` only — the same span the probes time.
 
 ## What is left
 
-The only untested difference is process topology: `pool.js` `fork()`s `src/worker.js` from the Fastify
-parent and drives it over IPC, where `pfdrv.js` is a fresh `node` process calling the addon directly with
-the same options and env. Worth checking there: whether anything in the parent competes for the NPU or the
-CPU set the decode threads use, and whether the fork inherits state (allocator arenas, CPU affinity,
-`ulimit`) that a fresh process does not.
+~3.2x: **~251 tok/s** in-process on cores 4-7 versus **~78 tok/s** served, after both fixes. The untested
+difference is process topology: `pool.js` `fork()`s `src/worker.js` from the Fastify parent and drives it
+over IPC, where `pfdrv.js` is a fresh `node` process calling the addon directly with the same options, env
+and (now) core set. Worth checking whether the fork inherits state a fresh process does not — allocator
+arenas, `ulimit`, cgroup `AllowedCPUs`, scheduler class (the worker runs at `nice -19`, which the probe did
+not) — and whether anything in the parent competes for the NPU.
+
+**Lesson from the affinity find.** Every hypothesis excluded above was excluded by varying it *in a probe*.
+Affinity was missed for a long time precisely because it is not visible in the env, the context params, or
+anything the process can see about itself without asking — and the one test that appeared to rule out
+contention measured an unrestricted external process, not the confined worker. When comparing a service
+against a probe, enumerate what the OS is doing *to* the process, not only what the process is doing.
 
 ## Related
 
