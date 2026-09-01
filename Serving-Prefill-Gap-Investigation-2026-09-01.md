@@ -1,0 +1,116 @@
+# Serving Prefill Gap — oRKLLM is ~4× slower than the same addon call (2026-09-01)
+
+**Verdict: open, with one hypothesis left.** On identical hardware, pack and runtime, a warm 519-token
+prefill measures **~240 tok/s** when the oRKLLM addon is driven from a plain `node` process and
+**~55–62 tok/s** when the same request goes through the running oRKLLM service. Everything outside our
+own request path has been excluded by measurement. What remains untested is the difference between a
+plain `node` process calling the addon and the `fork()`ed `worker.js` driven over IPC from the Fastify
+parent.
+
+Board: Radxa ROCK 5B (RK3588, 32 GB), kernel `6.1.115-vendor-rk35xx-fence #59`.
+Model: `Qwen3-1.7B-UD-Q4_K_XL.gguf` → int4 `.orkpack` (196 weights, 923.8 MiB, 2.24–2.35 GiB resident).
+Runtimes: measured across `b10701-ork`, `b10729-ork`, `b10739-ork` — the ratio is the same on all three.
+
+## One real fix came out of it
+
+`llama_context_params.embeddings` was set unconditionally in
+`src/addon/orkllm_llama_napi.cpp:InitModel`. In that mode the graph produces output for **every**
+position rather than only the one the batch flags, so the `lm_head` projection (2048 × 151936) runs once
+per prompt token. Every chat completion paid it. Ordering-controlled probe, same process/model/pack,
+varying only that flag:
+
+```
+emb=1 outs=512  (what we built)          13088.1 ms    39.12 tok/s
+emb=0 outs=512                            3845.4 ms   133.15 tok/s
+emb=0 outs=1    (generation needs only)   3688.7 ms   138.80 tok/s
+emb=1 outs=512  (repeat, ordering check) 12656.8 ms    40.45 tok/s
+```
+
+The repeat lands on the opener, so it is the flag and not first-touch cost. Only `infer_mode: 1`
+(last hidden layer, Eagle-3) needs it; `/v1/embeddings` is a mock that never reaches the addon. Now a load
+option defaulting false, resolved from the model's `speculative_mode` and part of the slot-reuse key
+(`oRKLLM@d41e3e0`). Served prefill went 25.5 → 68.9 tok/s on `b10701-ork`.
+
+That accounted for ~2.7× of the gap. The remaining ~4× is what this page is about.
+
+## Exclusion table
+
+All rows: same pack, same runtime, warm, 512/519-token prefill.
+
+| Hypothesis | Result | Verdict |
+|---|---|---|
+| Context params (`n_ctx`, `offload_kqv`, `n_rs_seq`, `n_outputs_max`) | oRKLLM's exact shape was the **fastest** config measured, 241.9 tok/s; ctx512 233.4, kqv=0 233.2, rs=1 230.8 | excluded |
+| Runtime version | in-process 138.8 (`b10701`) → 237.3 (`b10729`) → 239.7 (`b10739`); serving stayed 62 → 62 → 57 | excluded |
+| Stub vs source GGUF | loading the extracted `.orkpack.gguf` with the worker's env: **236.0** vs 241.9 on the plain GGUF | excluded |
+| `ORK_EVICT_SRC=1` (worker sets it) | 238.0 with, 237.5 without | excluded |
+| Decode on a fresh thread (`Run()` spawns one per request) | fresh 223.8 / 223.7 vs creating-thread 233.9, control 234.4 | ~4%, not the cause |
+| Node hosting (V8/libuv in-process) | node + shipped addon, warm: **237.3 / 237.0** | excluded |
+| Model reload per request | 1 × `Slot 0: loaded`, 0 unloads, 1 × `full model resident` across a 7-request run | excluded |
+| CPU contention with the service | llama-bench 261.3 with the service running vs 253.2 with it stopped | excluded |
+| Shape re-warm (see below) | six **identical** 519-token requests: 42.6, 55.1, 60.4, 56.4, 61.5, 57.0 — no convergence | excluded |
+| Batch construction in `Run()` | `batch_build=0.02 ms` vs `llama_decode=2153 ms` | excluded |
+
+Reference points on the same pack: `llama-bench` `pp512` = **236.1 ± 0.3** (ORK only), and prefill is flat
+from 128 tokens up (`pp64` 188.7, `pp128` 244.5, `pp256` 253.2, `pp512` 234.5) so prompt length is not a
+factor in the plateau.
+
+## Two methodology errors worth inheriting
+
+**1. Prompt length varied across measurements.** `prefill-scale.sh` measured 43/77/145/281/553 tokens and
+reported a flat ~16 ms/token, which I read as "constant per-token cost, no fixed overhead". But NPU prefill
+warm-up is **shape-dependent** — `ork_bench` states it outright:
+
+> run a warmup decode at the EXACT prefill shape (full `nt` tokens) BEFORE timing … they are
+> SHAPE-DEPENDENT: a smaller-M warmup loaded the weights but left the M=nt prefill paying a schedule
+> re-warm.
+
+So every point in that series was a first touch at a fresh M. Measured directly at 9 tokens: run 1 = 3.42
+tok/s, runs 2–6 = 22.4–23.3 tok/s — a **6.8× warm-up effect**. Any prefill number taken at a
+not-previously-seen shape is understated. (Re-measuring at a single repeated shape did not close the 4×,
+so this corrected the method without changing the verdict.)
+
+**2. A cold decode nearly became a false 2×.** The first node measurement was 120 tok/s and I almost
+attributed it to node hosting. It was the graph-alloc/first-touch decode — the bare C++ probe's own warm-up
+was 4267.3 ms / 119.98 tok/s, essentially the same number. With a warm-up added, node reaches 237.3. **The
+first decode after context creation costs ~2× the steady-state one** and must be discarded.
+
+## Method
+
+Four probes, all `dlopen`ing the runtime's own `libllama.so` so they measure the same code the service does.
+Each varies exactly one thing and repeats the first configuration last as an ordering control.
+
+- `ctxprobe.cpp` — context-param matrix
+- `thrprobe.cpp` — decode on the creating thread vs a freshly spawned one
+- `pfdrv.js` — drives the **shipped addon** from plain node with `pool.js`'s resolved options; three runs so
+  runs 2–3 are steady state
+- `samem.js` — six identical requests through the HTTP API, to separate shape re-warm from steady state
+
+Instrumentation added under `ORKLLM_PREFILL_DEBUG=1` (not committed): `[PF-CPAR]` dumps the context params
+as actually built, `[PF-DECODE]` times batch-build and `llama_decode` separately and names pid/tid. That is
+how the params were confirmed identical rather than assumed:
+
+```
+[PF-CPAR] n_ctx=4096 n_batch=512 n_ubatch=512 n_outputs_max=1 offload_kqv=1 flash=-1
+          type_k=1 type_v=1 n_rs_seq=16 n_threads=4 n_threads_batch=4 emb=0 ngl=999
+[PF-DECODE] chunk n_tokens=511 n_past=0 batch_build=0.02 ms llama_decode=2153 ms = 4.21 ms/token
+```
+
+Timing boundary, checked in source rather than assumed: `t0` in `Run()` sits **after** tokenization and
+after `clearCtxMemory()`, `t1` immediately after the last decode. So `perf.prefill_time_ms` covers batch
+construction plus `llama_decode` only — the same span the probes time.
+
+## What is left
+
+The only untested difference is process topology: `pool.js` `fork()`s `src/worker.js` from the Fastify
+parent and drives it over IPC, where `pfdrv.js` is a fresh `node` process calling the addon directly with
+the same options and env. Worth checking there: whether anything in the parent competes for the NPU or the
+CPU set the decode threads use, and whether the fork inherits state (allocator arenas, CPU affinity,
+`ulimit`) that a fresh process does not.
+
+## Related
+
+- [Large-Model Streaming & `.orkpack` Conversion](Large-Model-Streaming-and-orkpack-Conversion)
+- [NPU Inference Optimization](NPU-Inference-Optimization)
+- Upstream fixes found along the way: `llama.cpp-rockchip#4` (`--pack-bits` set the pack signature but not
+  its tier), `ork-driver#4` (`ork_ppl` scored max-entropy for int8 packs — fusion-aware preload was loading
+  per-tensor geometry under the fused cache key), `ork-driver#3` (`rknpu_job_next` UAF, fix on a branch).
