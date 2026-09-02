@@ -1,14 +1,14 @@
 # Serving Prefill Gap — oRKLLM vs the same addon call (2026-09-01)
 
-**Verdict: partially solved — two causes found and fixed, ~3.2× still unexplained.**
+**Verdict: partially solved — two causes fixed, one partial cause found, ~2.6× still unexplained.**
 
 Served prefill went **25.5 → 78.3 tok/s (3.1×)** across this investigation, from two fixes: an
 unconditional `llama_context_params.embeddings`, and a big-core classification that pinned inference
 workers to half the big cluster. A warm 519-token prefill now measures **~251 tok/s** driving the addon
 from a plain `node` process on the same four cores and **~71–80 tok/s** through the running service, so
 roughly **3.2× remains**. Every environment-level hypothesis has been excluded by measurement; what is
-still untested is the difference between a plain `node` process calling the addon and the `fork()`ed
-`worker.js` driven over IPC from the Fastify parent.
+fork+IPC topology has since been excluded too. What remains is a per-chain difference inside ggml-ork
+that black-box probing from oRKLLM cannot see — see "Where it actually still is" below.
 
 Board: Radxa ROCK 5B (RK3588, 32 GB), kernel `6.1.115-vendor-rk35xx-fence #59`.
 Model: `Qwen3-1.7B-UD-Q4_K_XL.gguf` → int4 `.orkpack` (196 weights, 923.8 MiB, 2.24–2.35 GiB resident).
@@ -91,6 +91,10 @@ All rows: same pack, same runtime, warm, 512/519-token prefill.
 | Addon binary (probe used an out-of-tree build) | shipped `.deb` addon via `ADDON=`: 250.7 / 251.4. Later bind-mounted the instrumented build OVER the installed one, so the served path ran the probe's binary — still slow | excluded |
 | `n_ctx` (worker resolves `ctx_window: 32768`, probe used 4096) | 252.1 at 32768 vs 250.0 at 4096 | excluded |
 | Run options (`routes.js` samplers, `messages` for chat templating) | baseline 249.7; no change | excluded |
+| `orkd` daemon vs direct lib | both report `direct in-process lib (single-stream)`; no `orkd` process running | excluded |
+| Op routing / kernel selection | `ORK_VERBOSE` diff: both paths run `mul_mat_i8`, zero `mul_mat_i4`, zero declines | excluded |
+| M=511 vs M=512 boundary | C++ probe: 245.6 at 511, 245.5 at 512 | excluded |
+| Sub-`ORK_MINM` chunk remainder | probe 251 (511 tok, one chunk) -> 201 (528 tok = 512+16) | **partial cause, ~20%** |
 | Shape re-warm (see below) | six **identical** 519-token requests: 42.6, 55.1, 60.4, 56.4, 61.5, 57.0 — no convergence | excluded |
 | Batch construction in `Run()` | `batch_build=0.02 ms` vs `llama_decode=2153 ms` | excluded |
 
@@ -173,10 +177,32 @@ calling the addon directly. Worth checking whether the fork inherits state a fre
 allocator arenas, `ulimit`, cgroup `AllowedCPUs`, inherited signal masks — and whether the IPC round trip
 or anything in the parent perturbs the decode.
 
-### Next step
+### A partial cause: the sub-`ORK_MINM` remainder chunk
 
-Diff `ORK_VERBOSE=1` output between one served decode and one probe decode, and compare which ops land on
-ORK versus CPU. Same technique that cracked the stub-fusion bug (142 vs 140 pack weights loaded).
+The addon chunks prefill at 512. A 519-token prompt becomes 512 + **7**, and 7 is below `ORK_MINM = 32`,
+so the remainder cannot use the NPU's amortised path — `ORK_VERBOSE` shows 551 separate `i8 chain: M=7`
+entries where a single-chunk prompt shows only clean `M=511` chains. Reproduced in the probe by varying
+only the prompt length:
+
+```
+511 tok (one chunk)      251 tok/s
+528 tok (512 + 16)       201 tok/s     <- ~20% for the remainder
+579 tok (512 + 67)       203 tok/s
+```
+
+Real, worth fixing, and **not the main cause**: a probe doing the same chunked work still runs 201 against
+the served path's 76.
+
+### Where it actually still is
+
+The `[PF-DECODE]` instrumentation, running inside the served path via the bind mount, times the **512-token
+chunk alone** at 6386 ms where the probe's equivalent is ~2030 ms — before any remainder is involved. So
+~2.6x remains after every environment-level factor is excluded and after accounting for the chunk tail.
+
+This is where black-box bisection from oRKLLM's side runs out. The two processes issue the same kernels
+with the same shapes on the same cores against the same pack, and one is 2.6x slower per chain. The next
+step is instrumentation *inside* ggml-ork — per-chain timing for the same `i8 chain: M=512`, compared
+between the two processes — rather than more probing from outside.
 
 **Lesson from the affinity find.** Every hypothesis excluded above was excluded by varying it *in a probe*.
 Affinity was missed for a long time precisely because it is not visible in the env, the context params, or
