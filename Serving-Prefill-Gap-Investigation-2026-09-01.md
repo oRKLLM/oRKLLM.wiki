@@ -85,6 +85,12 @@ All rows: same pack, same runtime, warm, 512/519-token prefill.
 | ~~CPU contention with the service~~ | **WAS A REAL CAUSE — see the affinity fix above.** The original test (llama-bench 261.3 with the service running vs 253.2 stopped) was valid only for an *external* process, which runs unrestricted. It said nothing about the confined worker, pinned to 2 cores. | **corrected** |
 | CPU affinity of the worker | worker had `6,7`; a probe pinned there gives 176.3 vs 251.6 on `4-7` | **cause, fixed** |
 | Scheduler priority (`nice -19`, what the worker runs at) | 251.4 / 250.4 at `nice -19` vs 251.2 / 250.7 at `nice 0`, both on cores 4-7 | excluded |
+| cgroup CPU limits | service cgroup has no `cpu.max` / `cpu.weight` / `cpuset` controller; `cpu.pressure` 0.00 | excluded |
+| `fork()` + IPC topology | forked child driven over IPC: 250.9 / 250.4 vs 251.4 standalone | excluded |
+| `silent:true` piped stdio (what `pool.js` uses, so the Logs page can capture libllama's stderr) | 251.5 / 251.4 piped+drained vs 251.3 inherited; child emitted ~0 lines | excluded |
+| Addon binary (probe used an out-of-tree build) | shipped `.deb` addon via `ADDON=`: 250.7 / 251.4. Later bind-mounted the instrumented build OVER the installed one, so the served path ran the probe's binary — still slow | excluded |
+| `n_ctx` (worker resolves `ctx_window: 32768`, probe used 4096) | 252.1 at 32768 vs 250.0 at 4096 | excluded |
+| Run options (`routes.js` samplers, `messages` for chat templating) | baseline 249.7; no change | excluded |
 | Shape re-warm (see below) | six **identical** 519-token requests: 42.6, 55.1, 60.4, 56.4, 61.5, 57.0 — no convergence | excluded |
 | Batch construction in `Run()` | `batch_build=0.02 ms` vs `llama_decode=2153 ms` | excluded |
 
@@ -139,7 +145,25 @@ construction plus `llama_decode` only — the same span the probes time.
 
 ## What is left
 
-~3.2x: **~251 tok/s** in-process on cores 4-7 versus **~78 tok/s** served, after both fixes.
+~3.2x: **~251 tok/s** in-process on cores 4-7 versus **~76-80 tok/s** served, after both fixes.
+
+### The decisive measurement: the slow path burns MORE CPU
+
+Bind-mounting the instrumented addon over the installed one put `[PF-DECODE]` inside the real serving
+path — proving the addon binary is not a variable, and giving a like-for-like decode timing:
+
+```
+             tok/s   llama_decode        cores busy (peak)
+probe         250      2032 ms  (511 tok)      1.18
+worker         76      6386 ms  (512 tok)      1.97
+```
+
+Both at `n_past=0`, both `batch_build` ~0.03 ms, so the whole difference is inside `llama_decode`.
+
+**The served path uses ~1.7x the CPU to run the same call 3.1x slower.** That excludes the entire class of
+starvation explanations — cores, threads, priority, cgroup — which is most of what had been tested. The
+shape instead suggests work that belongs on the NPU is falling back to the CPU in the served path only:
+the probe at 1.18 cores is largely *waiting* on the NPU, which is where the matmuls should be.
 
 Every environment-level hypothesis is now exhausted — the probe has been matched to the worker on context
 params, runtime, model file, env vars, decode thread, host process, core set and scheduler priority, and
@@ -148,6 +172,11 @@ still runs 3.2x faster. The one remaining structural difference is process topol
 calling the addon directly. Worth checking whether the fork inherits state a fresh process does not —
 allocator arenas, `ulimit`, cgroup `AllowedCPUs`, inherited signal masks — and whether the IPC round trip
 or anything in the parent perturbs the decode.
+
+### Next step
+
+Diff `ORK_VERBOSE=1` output between one served decode and one probe decode, and compare which ops land on
+ORK versus CPU. Same technique that cracked the stub-fusion bug (142 vs 140 pack weights loaded).
 
 **Lesson from the affinity find.** Every hypothesis excluded above was excluded by varying it *in a probe*.
 Affinity was missed for a long time precisely because it is not visible in the env, the context params, or

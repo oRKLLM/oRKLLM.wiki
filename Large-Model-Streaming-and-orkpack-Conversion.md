@@ -133,6 +133,43 @@ less of the model is on the accelerator. That is a residency story, not a slower
 Practical read: **mixed is the default worth having** — near-int4 size and speed, a third of the way to
 int8 on quality. Choose int8 only when accuracy dominates and the prefill penalty is acceptable.
 
+### The promotion budget is a curve, and one weight carries it (2026-09-01)
+
+Mixed precision is a ratio, not a point — `--pack-budget` decides how many qerr-ranked weights are
+promoted. Sweeping it, with the uniform int4 pack built once and reused as the qerr source for every
+point, and each scored identically:
+
+| promoted | pack MiB | perplexity | delta |
+|---|---|---|---|
+| 0 (int4) | 923.8 | 38.79 | — |
+| 5 | 953.8 | 38.32 | — |
+| 6 | 959.8 | 38.10 | -0.22 |
+| **7** | **965.8** | **31.94** | **-6.16** |
+| 8 | 971.8 | 31.66 | -0.28 |
+| 9 | 977.8 | 31.56 | -0.11 |
+| 10 | 983.8 | 30.44 | -1.12 |
+| 11 | 986.8 | 30.21 | -0.23 |
+| 12 | 995.8 | 30.08 | -0.13 |
+| all (int8) | 1584.2 | 23.59 | — |
+
+**It is not a knee, it is a single weight.** The 7th promotion moves perplexity by 6.16 where its
+neighbours move it by 0.1-1.1 — about 25x. From the qerr ranking that weight is
+**`blk.27.ffn_down.weight`** (qerr 0.2031), and nothing in the ranking distinguishes it: ranks 6 and 8
+(`blk.20`, `blk.21`) have qerr within 2% of it and contribute almost nothing.
+
+`blk.27` is the **last layer** of this 28-layer model, so its error reaches the output projection with no
+subsequent layers to attenuate it. The same layer appeared in the `b10687-ork` stub-fusion bug
+(`blk.27.ffn_gate`/`ffn_up`), which also manifested as a flattened logit distribution — the same
+"error lands on the logits undiluted" mechanism.
+
+**qerr orders the promotion but does not predict the benefit.** That is the finding worth carrying
+upstream: a last-layer bias (or any position weighting) would likely beat pure qerr ranking. Note also
+that `qerr_min = 0.05` filters nothing here — all 196 entries clear it, the lowest ranked being ~0.2.
+
+Practical: ~6 MiB gets ~80% of the available benefit if it buys `blk.27.ffn_down`; a budget below ~42 MiB
+is close to worthless on this model because qerr ranks the decisive weight 7th; and upstream's default
+`promote_budget_mb = 8` promotes 1-2 weights and never reaches it.
+
 ### Two things this measurement had to survive
 
 **int8 perplexity was unmeasurable until `b10729-ork`.** It returned `PPL = 151936.0000` — exactly
