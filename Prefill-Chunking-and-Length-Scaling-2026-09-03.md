@@ -112,6 +112,71 @@ Consequences:
   lower bound. A first attempt at a 10245-token request returned `prefill_tokens: 0` rather than a
   result — consistent with that runtime.
 
+### Why it is O(n²) — root cause (desk analysis, 2026-09-03)
+
+**The O(n²) itself is not a defect.** Causal attention computes a score for every (query, key) pair, so a
+prompt of n tokens has n(n+1)/2 pairs. Per *token* that is O(n) work, which is exactly the `B·n` term in
+the fit; the weight matmuls are the same fixed matrices for every token, which is the constant `A`. The
+two measured terms map one-to-one onto the two kinds of work — nothing is anomalous about the shape.
+
+**What IS anomalous is where it bites.** For Qwen3-1.7B (hidden 2048, 28 layers, 16 q / 8 kv heads,
+head_dim 128, ffn 6144):
+
+| | per token | measured rate | crossover |
+|---|---|---|---|
+| weight matmuls | 2.82 GFLOP (constant) | **374 GFLOP/s** — NPU, int8, pre-tiled pack | — |
+| attention | 114.7 kFLOP × n | **13.5 GFLOP/s** — CPU, 4× A76 | — |
+| **attention == weights** | | | **24,576 tokens in FLOPs, 887 in TIME** |
+
+The two crossovers differ by **27.7×**, which is exactly the ratio of the two effective throughputs. So
+attention overtakes the weights ~28× earlier than its FLOP count says it should, purely because it runs
+on a path ~28× slower per FLOP.
+
+**Why attention is on the CPU** — three nested reasons, in increasing order of how hard they are to fix:
+
+1. **Policy.** `ork_supports_op_inner` (ggml-ork.cpp:9749) declines it outright:
+   `case GGML_OP_FLASH_ATTN_EXT: … if (getenv("ORK_ATTN") == nullptr) return false;`, and the same gate
+   covers batched `MUL_MAT` (`ne[2]>1` — the QKᵀ / A·V pair) and `SOFT_MAX`. oRKLLM's `workerEnv()`
+   never sets `ORK_ATTN`, so serving always takes the CPU path. The gate's own comment marks it
+   experimental: *"measure NPU% + coherence before enabling by default."*
+2. **Architecture.** ork-driver's contract is `ork_npu_init / ork_pack / ork_run` — **pack a static
+   weight once, then stream activations through it**; the `.orkpack` is precisely that pre-tiled cache.
+   Attention has **no static operand**: Q, K and V are all per-request data, so there is nothing to
+   pre-tile and no pack cost to amortise. ggml-ork says this itself where it refuses to let "a dynamic
+   KV-cache operand fall into the int8 static-weight resolve path (which packs it as a weight ->
+   'not in orkpack' slow live-convert)."
+3. **Numerics.** The fast MAC is symmetric W8A8/W4A4 with per-tensor scales fixed at pack time. Attention
+   scores need per-block dynamic range, so the `ORK_ATTN` route is a *separate fp16* `ork_bmm` kernel
+   (requiring K%32, N%16), not the int8 one — a different and much less developed path.
+
+**Ruled out as causes** (so they are not mistaken for fixes):
+
+- *Flash attention being off.* It is on. `flash_attn_type` is left at AUTO, and AUTO always resolves to
+  enabled in this fork (`llama-context.cpp:519-523` — the device-mismatch disable branch is commented
+  out). The naive materialise-the-n×n-matrix path is already avoided.
+- *Thread starvation.* `cpar.n_threads = n_threads_batch = 4`, matching the 4 A76s the worker is pinned to.
+- *Chunk division.* Affects only the constant term; see above.
+
+**Open: is CPU attention compute- or bandwidth-bound?** Not settled, and it decides which fix is worth
+doing. The KV cache is **112 KiB/token** (2 × 8 kv-heads × 128 × f16 × 28 layers) = **678 MB at n=5913**,
+far beyond any cache, so every attention op streams it from DRAM. Arithmetic intensity is **2.0 FLOP/byte**
+before query-block reuse, against an RK3588 machine balance of ~15 FLOP/byte — so it needs a query block
+of ≳8 merely to be compute-bound at all. A no-reuse upper bound on traffic at n=5913 is 2.0 TB over 297 s
+= **6.8 GB/s**, which is the same order as the board's usable DRAM bandwidth. Flash attention does tile,
+so real traffic is lower and this is an upper bound, not a verdict.
+
+**Discriminating test (cheap, uses a feature that already exists):** run the same length sweep with
+`kv_cache_quant` at q8_0 and at turbo2/3/4. Those cut KV *bytes* 2-8× while leaving the FLOPs unchanged.
+If attention time falls roughly in proportion, it is bandwidth-bound — and KV quantisation is then a
+**prefill speedup**, not just a memory saving, which is not how it is currently described anywhere. If
+the time barely moves, it is compute-bound and the fix is either `ORK_ATTN` (NPU fp16 bmm) or a better
+CPU kernel — note 13.5 GFLOP/s is only ~9% of the ~150 GFLOP/s fp32 NEON peak of 4× A76 @2.4 GHz, and
+head_dim 128 with f16 KV should admit fp16 arithmetic at ~2× the fp32 rate.
+
+**Expected payoff.** At 4142 tokens attention is 82% of prefill; at 5913, 87%. A 4× attention speedup
+moves the time crossover from ~890 to ~3,500 tokens and cuts 6k-token prefill roughly 2.5×. That is
+worth far more than anything chunk division can offer (+5.6%).
+
 ### Method notes
 
 - **The harness must calibrate chars-per-token.** It originally assumed 4.6; the real ratio on this
