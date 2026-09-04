@@ -234,6 +234,51 @@ explicit quality-vs-speed trade rather than an unexamined default. It cannot be 
 llama-bench (turbo needs `ggml_vk_set_mode`, which only the addon calls), but `pool.js` honours a saved
 `kv_type_k` ahead of the forced value, so a throwaway instance can reach it.
 
+**Matched turbo3 tested — the "keep K and V the same type" rule does NOT transfer to turbo.** Run on a
+throwaway instance (fresh DB, `n_ctx=4096`, `[CPAR-DBG]`-verified types) so production was untouched:
+
+| tokens | q8_0 K + turbo3 V (`type_k=8 type_v=43`) | turbo3/turbo3 (`type_k=43 type_v=43`) |
+|--------|------------------------------------------|-----------------------------------------|
+| 402 | **91.60** | 69.57 (**−24%**) |
+| 1975 | 41.10 | 40.80 (tie) |
+| 3943 | 24.48 | 24.96 (+2%, within noise) |
+
+turbo-on-K has a *worse fixed cost* but a *slightly better slope*, so a 2-point fit projected an 11% matched
+win at 4000. **Measured, it was 2% — inside noise.** The projection was wrong; matched turbo never
+meaningfully wins in the measured range. The reason mixing hurts for q8_0/f16 but not for turbo is that
+turbo's codec (inverse WHT + polar dequant) is far heavier than a q8_0 scale-multiply, and K is read in
+QKᵀ — so putting turbo on K costs more than any kernel specialisation returns.
+
+**Conclusion: oRKLLM's existing `never lead with turbo K` policy is correct on speed as well as quality,
+and needs no change.** Its motivation was error amplification through the softmax (K perturbs the scores,
+V error averages out); it also happens to be the faster arrangement at every length measured.
+
+**Control that retired an `n_ctx` confound:** `(q8_0, turbo3)` measured 91.60/41.10 at `n_ctx=4096` vs
+90.47/41.04 at `n_ctx=32768` on production — context *allocation* size does not affect prefill throughput,
+so the turbo-vs-f16 comparison was never contaminated by it. (`ORKLLM_LOGIT_DEBUG`'s `[BATCH-DBG]` logging
+costs ≤1% — same control.)
+
+> **Correction (2026-09-03): the ~365 µs "NPU submit floor" is path-specific, not a hardware property.**
+> ggml-ork has two submit paths: the blocking mcworker (`run_i8`) — which is what that comment measured —
+> and the **non-blocking doorbell** (`ork_submit_async` / `ork_dyn_begin_mc`, `ork_mm_run_sliced`,
+> `run_i4_bchain_db`). On the doorbell the cost is **~5 µs to start a loop and ~nothing while it is
+> spinning** (ggml-ork.cpp:398 independently measures chained doorbell at M=1 as 1.18× the per-channel
+> cost). Any reasoning that multiplies 365 µs by a submit count is therefore measuring the wrong path.
+>
+> This matters well beyond KV: the comment justifying `ORK_MINM` and decode-on-CPU argues *"~197
+> submits/token at 365 µs each is ~72 ms before any compute benefit"*. On a spinning doorbell that ~72 ms
+> largely evaporates, so **both the `ORK_MINM` threshold and the M=1-decode-is-a-CPU-path policy are
+> calibrated against a cost the doorbell path does not pay** — worth re-deriving the crossover with the
+> doorbell forced. ggml-ork.cpp:6062 already anticipates this ("the thread-free doorbell should overlap
+> for free"; the blocking rendezvous "lost net (profiled)").
+>
+> It also strengthens the heterogeneous-overlap case: with no dispatch tax while spinning, pipelining
+> layer *i*'s FFN on the NPU against layer *i−1*'s KV work on the GPU has essentially no per-op cost —
+> the blocker is that ggml's scheduler assigns whole ops to backends with a sync at each boundary and has
+> no multi-stream/software-pipelining model. What it does *not* change: flash attention still cannot be
+> decomposed across processors (its efficiency comes from never materialising the n×n intermediate), and
+> the dequant cost lives *inside* that fused loop, so cheaper dispatch cannot reach it.
+
 **Serving overhead: there is none.** With KV type matched, served f16 (`3.23 + 0.00214·n`) equals the CLI
 baseline (`3.57 + 0.00206·n`) — served is in fact marginally *faster* at every length (244.66/136.30/85.59
 vs 227.07/130.19/84.56). **This closes the ~2.6× residual from
