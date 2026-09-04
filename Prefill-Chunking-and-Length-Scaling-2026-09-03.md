@@ -89,6 +89,21 @@ single novel chunk size is reused 20 times *within the same request* while borro
 
 ---
 
+> **Reality check (2026-09-03, same day):** every "served" number in section 2 was measured with the
+> board's saved per-model `kv_cache_quant` = **turbo3** (`[CPAR-DBG]` shows `type_k=8` (q8_0),
+> `type_v=43` (turbo3), `n_ctx=32768`, `ngl=0`), NOT the f16 default that was assumed and never verified.
+> The curve below is therefore a *turbo3* curve. The f16 baseline, measured with `llama-bench` on the same
+> model/pack/board, is **`3.57 + 0.00206·n` ms/token** — 2.1× better on the constant and **4.1× better on
+> the attention slope**. Corrected figures: attention is ~56 GFLOP/s (≈36% of the A76 cluster's fp32 NEON
+> peak, not the 13.5 GFLOP/s / 18% stated below), and a 10245-token prompt extrapolates to **~4.2 minutes,
+> not ~16**. What survives unchanged: the O(n²) shape, attention being CPU-side and off the NPU (still ~70%
+> of prefill at n=4000 even on f16), and all of section 1 — the chunk-strategy runs shared one config, so
+> the ranking is unaffected.
+>
+> The apparent "server is 4× slower than the CLI" gap was **not** serving overhead (not IPC, not the Node
+> event loop, not the abort callback — all of which are O(1) per request and cannot produce a slope). It
+> was this configuration difference. Always read `[CPAR-DBG]` before comparing two processes.
+
 ## 2. Prefill length scaling — the dominant effect
 
 | tokens | 402 | 991 | 2073 | 3451 | 4142 | 5913 |
@@ -165,13 +180,38 @@ of ≳8 merely to be compute-bound at all. A no-reuse upper bound on traffic at 
 = **6.8 GB/s**, which is the same order as the board's usable DRAM bandwidth. Flash attention does tile,
 so real traffic is lower and this is an upper bound, not a verdict.
 
-**Discriminating test (cheap, uses a feature that already exists):** run the same length sweep with
-`kv_cache_quant` at q8_0 and at turbo2/3/4. Those cut KV *bytes* 2-8× while leaving the FLOPs unchanged.
-If attention time falls roughly in proportion, it is bandwidth-bound — and KV quantisation is then a
-**prefill speedup**, not just a memory saving, which is not how it is currently described anywhere. If
-the time barely moves, it is compute-bound and the fix is either `ORK_ATTN` (NPU fp16 bmm) or a better
-CPU kernel — note 13.5 GFLOP/s is only ~9% of the ~150 GFLOP/s fp32 NEON peak of 4× A76 @2.4 GHz, and
-head_dim 128 with f16 KV should admit fp16 arithmetic at ~2× the fp32 rate.
+**ANSWERED (2026-09-03): compute-bound, and quantised KV is a large prefill REGRESSION.**
+`llama-bench`, same model/pack/board, `-fa on -t 4 -b 512 -ub 512 -ngl 99 -dev ORK`, ORK_QUANT=4, 3 reps:
+
+| prompt | KV f16 | KV q8_0 | change |
+|--------|--------|---------|--------|
+| pp400 | 227.07 ± 1.18 | 167.20 ± 0.17 | −26% |
+| pp2000 | 130.19 ± 0.12 | 56.27 ± 0.04 | −57% |
+| pp4000 | 84.56 ± 0.04 | 26.77 ± 0.03 | **−68%** |
+
+- **f16: `3.57 + 0.00206·n` ms/token** — fits all three points to 0.2%.
+- **q8_0: attention slope 0.00872** — **4.2× WORSE**, and superlinear (a linear fit misses the short end
+  by 13%, so it degrades faster than n).
+
+Halving the KV bytes made attention **4.2× slower**, where a bandwidth-bound path would have predicted
+roughly 0.5×. So the hypothesis is **refuted**: attention here is compute-bound, and ggml's CPU
+flash-attention pays more to unpack q8_0 K/V blocks inside the inner loop than it saves in traffic. The
+earlier 6.8 GB/s traffic estimate was an explicit no-reuse upper bound; with FA's tiling the real traffic
+never approaches the board's bandwidth, so there was no wall to hit.
+
+**Consequences.**
+- **KV quantisation is not a prefill optimisation — it is a prefill regression** on this path. It remains a
+  legitimate *memory-capacity* feature (112 KiB/token at f16 is what makes long contexts expensive), but the
+  Models UI "KV Cache Compression" dropdown offers it with no indication that it can more than halve
+  prompt-processing speed. Worth a caption.
+- **The board was serving this model on turbo3**, i.e. paying that regression by default — see the reality
+  check above.
+- **The remaining prefill fix has to be compute-side**: `ORK_ATTN` (batched QKᵀ/A·V onto the NPU; the code
+  exists, is off by default, marked experimental) or a better CPU kernel (f16 KV + head_dim 128 should admit
+  fp16 NEON at ~2× the fp32 rate).
+- **Turbo KV still needs its own measurement.** It runs the KV ops on the Mali GPU rather than the CPU, so it
+  is a different mechanism from q8_0 — not a further step along the same axis. The served turbo3 curve
+  suggests it is worse than q8_0, but that was never a controlled comparison.
 
 **Expected payoff.** At 4142 tokens attention is 82% of prefill; at 5913, 87%. A 4× attention speedup
 moves the time crossover from ~890 to ~3,500 tokens and cuts 6k-token prefill roughly 2.5×. That is
