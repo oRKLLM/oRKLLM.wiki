@@ -199,6 +199,60 @@ flash-attention pays more to unpack q8_0 K/V blocks inside the inner loop than i
 earlier 6.8 GB/s traffic estimate was an explicit no-reuse upper bound; with FA's tiling the real traffic
 never approaches the board's bandwidth, so there was no wall to hit.
 
+**The full KV matrix (llama-bench, same model/pack/board, 3 reps, `-fa on`).** Attention slope is
+(ms/token at 2000 − ms/token at 400) / 1600:
+
+| type_k | type_v | pp400 | pp2000 | slope | vs f16 | processor |
+|--------|--------|-------|--------|-------|--------|-----------|
+| f16 | f16 | 227.07 | 130.19 | **0.00205** | 1.0× | CPU |
+| q8_0 | q8_0 | 167.20 | 56.27 | 0.00737 | 3.6× | CPU |
+| q8_0 | f16 | 161.25 | 40.36 | 0.01161 | 5.7× | CPU |
+| f16 | q8_0 | 145.72 | 35.55 | 0.01329 | 6.5× | CPU |
+| q8_0 | turbo3 | *(served)* | | 0.00842 | 4.1× | Mali GPU |
+
+**Two independent penalties stack:**
+
+1. **Quantising KV at all — 3.6×.** Matched q8_0 vs matched f16. This is dequantisation inside ggml's CPU
+   flash-attention inner loop, and it is why the bandwidth hypothesis failed: halving the bytes costs more
+   in ALU than it saves in traffic.
+2. **MIXING the two types — a further ~1.6-1.8×.** Both mixed pairs are worse than *both* matched pairs,
+   including worse than quantising both sides. That is the signature of falling off a specialised
+   (type_k, type_v) flash-attention kernel onto a generic path.
+
+**The GPU is not the culprit.** q8_0 runs entirely on the CPU with `GGML_DISABLE_VULKAN=1` and shows the
+same ~4× as turbo3 on the Mali (0.00737 vs 0.00842). Two different processors, same cost, because both pay
+per-access dequant. For reference the Mali-G610 reports `fp16: 1, bf16: 0, int dot: 1, matrix cores: none`
+— no MAC array, so it has no fast matmul path in *any* dtype; but that is not what this measurement is
+showing.
+
+**This lands on oRKLLM's own policy.** `pool.js` forces `kv_type_k = q8_0` whenever V is turbo or q8_0 (the
+"never lead with turbo K" rule, motivated by K error being amplified through the softmax while V error
+averages out). That is sound on quality grounds, but it means every turbo user runs a **mixed pair by
+construction** and pays penalty 2 on top of penalty 1. **Unmeasured and worth measuring: `(turbo3, turbo3)`
+matched.** If a matched turbo pair recovers the ~1.7× mixing penalty, the asymmetric policy becomes an
+explicit quality-vs-speed trade rather than an unexamined default. It cannot be measured through
+llama-bench (turbo needs `ggml_vk_set_mode`, which only the addon calls), but `pool.js` honours a saved
+`kv_type_k` ahead of the forced value, so a throwaway instance can reach it.
+
+**Serving overhead: there is none.** With KV type matched, served f16 (`3.23 + 0.00214·n`) equals the CLI
+baseline (`3.57 + 0.00206·n`) — served is in fact marginally *faster* at every length (244.66/136.30/85.59
+vs 227.07/130.19/84.56). **This closes the ~2.6× residual from
+[Serving Prefill Gap (2026-09-01)](Serving-Prefill-Gap-Investigation-2026-09-01): it was the per-model
+turbo3 KV setting, not serving overhead.** That investigation's exclusion table was right about every
+mechanism it tested (orkd, op routing, fork+IPC, cgroup, affinity, priority); the variable nobody checked
+was oRKLLM's own saved KV setting. Read `[CPAR-DBG]` before comparing two processes.
+
+**Controlled turbo3 vs f16, both in the serving path:**
+
+| tokens | served turbo3 | served f16 | turbo3 cost |
+|--------|---------------|-----------|-------------|
+| 402 | 90.47 | 244.66 | 2.70× |
+| 1975 | 41.04 | 136.30 | 3.32× |
+| 3943 | 24.48 | 85.59 | 3.50× |
+
+turbo3 = `7.67 + 0.00842·n`, f16 = `3.23 + 0.00214·n` — 2.4× on the constant, 3.9× on the slope. CPU load
+average during the two runs: **1.3-2.0 (turbo3) vs 3.6 (f16)**, i.e. the CPU idles while the Mali works.
+
 **Consequences.**
 - **KV quantisation is not a prefill optimisation — it is a prefill regression** on this path. It remains a
   legitimate *memory-capacity* feature (112 KiB/token at f16 is what makes long contexts expensive), but the
