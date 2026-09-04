@@ -261,9 +261,15 @@ costs ≤1% — same control.)
 > **Correction (2026-09-03): the ~365 µs "NPU submit floor" is path-specific, not a hardware property.**
 > ggml-ork has two submit paths: the blocking mcworker (`run_i8`) — which is what that comment measured —
 > and the **non-blocking doorbell** (`ork_submit_async` / `ork_dyn_begin_mc`, `ork_mm_run_sliced`,
-> `run_i4_bchain_db`). On the doorbell the cost is **~5 µs to start a loop and ~nothing while it is
-> spinning** (ggml-ork.cpp:398 independently measures chained doorbell at M=1 as 1.18× the per-channel
-> cost). Any reasoning that multiplies 365 µs by a submit count is therefore measuring the wrong path.
+> `run_i4_bchain_db`). The ork-driver wiki already had the numbers on record: `tools/chain_probe`
+> ([ork-driver wiki → MoE PC-Chaining](https://github.com/oRKLLM/ork-driver/wiki/Exp-2026-06-21-Mixture-of-Experts-PC-Chaining-and-Scheduler-Programming))
+> measured **58.1 µs/matmul across 8 separate submits vs 5.2 µs/matmul in one chained submit (11.21×,
+> "zero CPU intervention")**, and the
+> [Dynamic Submit API & Doorbell](https://github.com/oRKLLM/ork-driver/wiki/Exp-2026-07-16-Dynamic-Submit-API-and-Doorbell)
+> page puts NONBLOCK per-op progress overhead at **"a few µs/op"** (its ~167 µs figure is the NONBLOCK
+> *submit*, not a per-op cost); `ggml-ork.cpp:398` measures chained doorbell at M=1 at 1.18× the
+> per-channel cost. So it is **~5 µs per op inside a chain and no per-op submit cost while spinning**.
+> Any reasoning that multiplies 365 µs by a submit count is therefore measuring the wrong path.
 >
 > This matters well beyond KV: the comment justifying `ORK_MINM` and decode-on-CPU argues *"~197
 > submits/token at 365 µs each is ~72 ms before any compute benefit"*. On a spinning doorbell that ~72 ms
